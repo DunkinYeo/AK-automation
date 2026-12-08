@@ -1076,6 +1076,7 @@ def api_status():
         start_ts = _state["start_ts"]
         stopping = _state.get("stopping", False)
         running  = bool(proc and proc.poll() is None) and not stopping
+        pid_confirmed_dead = False
 
         # Re-attached run (server restarted; no Popen handle, pid only) --
         # skipped entirely while a Stop is in progress: /api/stop's own
@@ -1088,7 +1089,11 @@ def api_status():
             if _pid_is_our_run(_state["pid"]):
                 running = True
             elif not _pid_alive(_state["pid"]):
+                # The re-attached run is gone. Remember that for this
+                # response: start_ts and the old events below must not
+                # bring it back as running (review 2026-12-08, P2).
                 _state["pid"] = None
+                pid_confirmed_dead = True
                 _clear_run_state()
             # else: alive but unverified this poll (slow/blocked `ps`) --
             # keep the pid and the file; the next poll checks again.
@@ -1109,7 +1114,7 @@ def api_status():
         # terminal event was logged (issue #21: a SIGKILL/segfault skips
         # both run_complete and run_failed, so _terminal_event() alone
         # can't tell "still running" from "died without a trace").
-        proc_confirmed_dead = bool(proc and proc.poll() is not None)
+        proc_confirmed_dead = bool(proc and proc.poll() is not None) or pid_confirmed_dead
         terminal = _terminal_event(events) if events else None
         # A terminal event means the run is functionally done even if the
         # OS process hasn't exited yet — e.g. #34's class of
@@ -1124,16 +1129,19 @@ def api_status():
         if terminal is not None:
             running = False
         # If test process isn't tracked but events exist and look active, treat as running
-        if not running and not proc_confirmed_dead and events and (proc or start_ts):
+        # Not while a Stop is in progress: the old events would otherwise
+        # flip the run back to running mid-teardown (review 2026-12-08, P2).
+        if not running and not stopping and not proc_confirmed_dead and events and (proc or start_ts):
             if terminal is None:
                 running = True
-        elif proc_confirmed_dead and terminal is None and out_dir:
+        elif proc_confirmed_dead and terminal is None and out_dir and not stopping:
             # Record the abnormal exit so it shows up in the report/log
             # instead of silently vanishing with no trace.
             synthetic = {
                 "ts": datetime.datetime.now().isoformat(timespec="seconds"),
                 "event": "run_failed",
-                "data": {"error": f"process exited unexpectedly (code {proc.poll()})"},
+                "data": {"error": "process exited unexpectedly (code "
+                                  f"{proc.poll() if proc else 'unknown'})"},
             }
             try:
                 with open(Path(out_dir) / "events.jsonl", "a", encoding="utf-8") as f:
@@ -1141,6 +1149,7 @@ def api_status():
                 events.append(synthetic)
             except Exception:
                 pass
+            terminal = "run_failed"
         elif proc_confirmed_dead and terminal is not None:
             # issue #20: this tracked run genuinely finished (naturally or
             # crashed-then-logged) — clear the persisted pid pointer now
@@ -1150,8 +1159,28 @@ def api_status():
             _clear_run_state()
         exit_code = proc.poll() if proc else None
 
+        # One verdict for the page (review 2026-12-08, P1): the terminal
+        # event decides the result, not the exit code -- the process can
+        # still be tearing down after run_complete (exit_code None), which
+        # the page used to show as Failed and then stop polling.
+        if terminal in ("run_complete", "run_ended_study_complete"):
+            outcome = "complete"
+        elif terminal == "run_failed":
+            outcome = "failed"
+        elif stopping:
+            outcome = None
+        elif proc_confirmed_dead:
+            outcome = "failed"
+        else:
+            outcome = None
+        finishing = (terminal is not None and not proc_confirmed_dead
+                     and (bool(proc and proc.poll() is None) or bool(_state.get("pid"))))
+
         return jsonify({
             "running":   running,
+            "stopping":  bool(stopping),
+            "finishing": finishing,
+            "outcome":   outcome,
             "exit_code": exit_code,
             "appium":    appium_ok(),
             "events":    events,

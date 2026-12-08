@@ -1064,7 +1064,7 @@ async function init() {
     syncFormToRunningSession(s.events);
     setUIRunning(true); startPolling();
   } else {
-    if (s.exit_code !== null && s.exit_code !== undefined) showFinished(s.exit_code);
+    if (s.outcome || (s.exit_code !== null && s.exit_code !== undefined)) showFinished(finishCode(s));
     setUIRunning(false);  // also seeds the standalone capture-logs button state from the device list just loaded
   }
   restoreFields();
@@ -1547,9 +1547,24 @@ async function poll() {
   if (s.running) {
     syncFormToRunningSession(s.events);
   } else if (pollTimer) {
-    stopPolling(); setUIRunning(false); showFinished(s.exit_code ?? -1);
+    // Stop in progress, no result yet: keep polling, don't call it Failed.
+    if (s.stopping && !s.outcome) { showStopping(); return; }
+    stopPolling(); setUIRunning(false); showFinished(finishCode(s));
     _formSyncedToRun = false;
   }
+}
+
+// The server's terminal-event verdict wins over the exit code: the process
+// can still be tearing down after run_complete (exit_code null).
+function finishCode(s) {
+  if (s.outcome === 'complete') return 0;
+  if (s.exit_code !== null && s.exit_code !== undefined) return s.exit_code;
+  return -1;
+}
+
+function showStopping() {
+  const chip = document.getElementById('run-chip');
+  chip.className = 'chip chip-warn'; chip.textContent = 'Stopping…';
 }
 
 function renderLog(events, reset = false) {
