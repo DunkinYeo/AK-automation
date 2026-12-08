@@ -1067,7 +1067,7 @@ async function init() {
     syncFormToRunningSession(s.events);
     setUIRunning(true); startPolling();
   } else {
-    if (s.exit_code !== null && s.exit_code !== undefined) showFinished(s.exit_code);
+    if (s.outcome || (s.exit_code !== null && s.exit_code !== undefined)) showFinished(finishCode(s));
     setUIRunning(false);  // also seeds the standalone capture-logs button state from the device list just loaded
   }
   restoreFields();
@@ -1585,10 +1585,19 @@ async function poll() {
     // this tab's own Stop request is still open; stopTest() finishes the UI
   } else if (pollTimer) {
     resetStopBtn();
-    stopPolling(); setUIRunning(false); showFinished(s.exit_code ?? -1);
+    stopPolling(); setUIRunning(false); showFinished(finishCode(s));
     _formSyncedToRun = false;
   }
 }
+
+// The server's terminal-event verdict wins over the exit code: the process
+// can still be tearing down after run_complete (exit_code null).
+function finishCode(s) {
+  if (s.outcome === 'complete') return 0;
+  if (s.exit_code !== null && s.exit_code !== undefined) return s.exit_code;
+  return -1;
+}
+
 
 function renderLog(events, reset = false) {
   if (!events?.length && !reset) return;
