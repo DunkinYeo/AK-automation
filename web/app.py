@@ -144,6 +144,12 @@ def _pid_identity(pid):
         # unchanged, this only reduces how often a merely-slow `ps`
         # triggers it.
         out, _ = proc.communicate(timeout=15)
+        if proc.returncode != 0 or not (out or "").strip():
+            # The check failed (non-zero exit) or gave no command line:
+            # communicate() doesn't raise for that. If the pid is still
+            # alive it's unknown, not "something else" -- callers would
+            # clear a live run (review 2026-12-08).
+            return None if _pid_alive(pid) else False
         # Windows CommandLine comes back with backslashes (issue #31) —
         # normalize before matching so a real Windows run doesn't fail its
         # own identity check.
@@ -187,14 +193,25 @@ def _run_already_active() -> bool:
     is still a live process (issue #16: /api/start's guard previously
     only checked `proc`, so Start could spawn a second automation
     process onto the same device after a server restart)."""
+    return _run_activity() is not None
+
+
+def _run_activity():
+    """"active": a run is going. "unknown": a re-attached pid is alive but
+    its identity check failed -- it may be our run, so it blocks a Start
+    too (review 2026-12-08: a ps timeout let a second run start on the same
+    phone). None: nothing running."""
     proc = _state["proc"]
     if proc and proc.poll() is None:
-        return True
+        return "active"
     pid = _state.get("pid")
+    if not pid:
+        return None
     # Identity-checked, not just alive (issue #33 — same reasoning as
     # #20/#30): a stale/reused pid must not block a legitimate Start by
     # looking like an already-active run.
-    return bool(pid and _pid_is_our_run(pid))
+    ident = _pid_identity(pid)
+    return "active" if ident is True else "unknown" if ident is None else None
 
 
 def _append_run_event(out_dir: str, name: str, data: dict) -> None:
@@ -1204,7 +1221,11 @@ def api_status():
 @app.route("/api/start", methods=["POST"])
 def api_start():
     with _lock:
-        if _run_already_active():
+        activity = _run_activity()
+        if activity == "unknown":
+            return jsonify({"error": "Couldn't confirm whether the previous test is still "
+                                     "running (process check failed). Try again in a moment."}), 503
+        if activity:
             return jsonify({"error": "Already running."}), 400
 
         data     = request.json or {}
