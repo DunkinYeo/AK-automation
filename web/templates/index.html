@@ -1066,9 +1066,12 @@ async function init() {
   } else if (s.running) {
     syncFormToRunningSession(s.events);
     setUIRunning(true); startPolling();
+  } else if (s.finishing) {
+    showFinishing(s); startPolling();
   } else {
-    if (s.exit_code !== null && s.exit_code !== undefined) showFinished(s.exit_code);
     setUIRunning(false);  // also seeds the standalone capture-logs button state from the device list just loaded
+    // After setUIRunning, which sets the chip to Idle and hid the result.
+    if (s.outcome || (s.exit_code !== null && s.exit_code !== undefined)) showFinished(finishCode(s));
   }
   restoreFields();
 }
@@ -1432,10 +1435,26 @@ async function stopTest() {
   if (!confirm('Stop the test?')) return;
   _stopRequested = true;
   setUIStopping();
-  let r = null;
-  try { r = await fetch('/api/stop', { method: 'POST' }).then(x => x.json()); } catch {}
+  let ok = false, r = null;
+  try {
+    const resp = await fetch('/api/stop', { method: 'POST' });
+    r = await resp.json().catch(() => null);
+    ok = resp.ok && !!(r && r.ok);
+  } catch {}
   _stopRequested = false;
-  if (r && r.already_stopping) {
+  if (!ok) {
+    // The stop didn't go through (HTTP error, network, no ok): the run may
+    // still be going. Say so, give Stop back and keep watching the real
+    // state instead of showing Stopped (review 2026-12-08, P1).
+    resetStopBtn();
+    const chip = document.getElementById('run-chip');
+    chip.className = 'chip chip-err'; chip.textContent = 'Stop failed';
+    if (!pollTimer) startPolling();
+    alert('Stop failed' + (r && r.error ? `: ${r.error}` : '') +
+          '. The test may still be running — check the status and try again.');
+    return;
+  }
+  if (r.already_stopping) {
     // Another tab's Stop is doing the teardown: keep showing Stopping…
     // and let polling flip to Stopped when it's done.
     if (!pollTimer) startPolling();
@@ -1583,12 +1602,41 @@ async function poll() {
     syncFormToRunningSession(s.events);
   } else if (_stopRequested) {
     // this tab's own Stop request is still open; stopTest() finishes the UI
+  } else if (s.finishing) {
+    showFinishing(s);         // result shown; Start held until cleanup ends
   } else if (pollTimer) {
-    resetStopBtn();
-    stopPolling(); setUIRunning(false); showFinished(s.exit_code ?? -1);
+    resetStopBtn(); _finishingShown = false;
+    stopPolling(); setUIRunning(false); showFinished(finishCode(s));
     _formSyncedToRun = false;
   }
 }
+
+// The server's terminal-event verdict wins over the exit code: the process
+// can still be tearing down after run_complete (exit_code null).
+// The run logged its end but its process is still cleaning up (app-log
+// capture, settings restore): show the result now, but keep Start (and the
+// standalone log capture, which needs the phone) off and keep polling until
+// the server drops `finishing` -- a Start now is refused as "Already
+// running" (review 2026-12-08, P2).
+function showFinishing(s) {
+  if (!_finishingShown) {
+    setUIRunning(false);
+    _finishingShown = true;
+  }
+  showFinished(finishCode(s));
+  document.getElementById('start-btn').disabled = true;
+  setCaptureLogsEnabled(false, 'The run is still finishing');
+  const chip = document.getElementById('run-chip');
+  chip.textContent += ' · finishing…';
+}
+let _finishingShown = false;
+
+function finishCode(s) {
+  if (s.outcome === 'complete') return 0;
+  if (s.exit_code !== null && s.exit_code !== undefined) return s.exit_code;
+  return -1;
+}
+
 
 function renderLog(events, reset = false) {
   if (!events?.length && !reset) return;
@@ -1614,11 +1662,16 @@ function renderLog(events, reset = false) {
   if (empty && wrap.children.length > 1) empty.remove();
 }
 
+// Same set as web/app.py's _TERMINAL_EVENT_NAMES.
+const RUN_END_EVENTS = new Set(['run_complete', 'run_failed', 'run_ended_study_complete']);
+
 function updateProgress(events) {
   let startTs = null, durationH = null, studyWarned = false, studyDone = null, untilStudy = false;
+  let endedTs = null;  // terminal event of the latest run: elapsed stops there
   const studySamples = [];
   for (const e of (events || [])) {
-    if (e.event === 'run_start') { startTs = e.ts; durationH = e.data?.duration_hours; untilStudy = !!e.data?.until_study_end; }
+    if (e.event === 'run_start') { startTs = e.ts; durationH = e.data?.duration_hours; untilStudy = !!e.data?.until_study_end; endedTs = null; }
+    else if (RUN_END_EVENTS.has(e.event)) { if (!endedTs) endedTs = e.ts; }
     else if (e.event === 'study_progress') studySamples.push({ t: new Date(e.ts).getTime(), p: e.data?.percent });
     else if (e.event === 'study_end_warning') studyWarned = true;
     else if (e.event === 'study_completed') studyDone = e.data || {};
@@ -1670,7 +1723,11 @@ function updateProgress(events) {
     studyEl.style.display = 'none';
   }
   if (!startTs || !durationH) return;
-  const elapsed = (Date.now() - new Date(startTs).getTime()) / 1000;
+  // A finished run's elapsed time ends at its terminal event, not at the
+  // moment the page is opened (review 2026-12-08: 08:00-10:00 run shown
+  // at 12:00 read "4h 0m").
+  const nowMs = endedTs ? new Date(endedTs).getTime() : Date.now();
+  const elapsed = (nowMs - new Date(startTs).getTime()) / 1000;
   // Auto mode (issue #12): duration_hours is a safety cap (AUTO_MAX_HOURS), not the
   // real target — elapsed/cap made the bar look barely-moved right before
   // completion (e.g. 24h/168h = 14% while the app study itself was at
@@ -1689,7 +1746,7 @@ function updateProgress(events) {
   // End time / time left (issue #12): auto mode ends at study completion,
   // manual mode at the configured duration
   const endTs = new Date(startTs).getTime() + durationH * 3600 * 1000;
-  const leftMs = Math.max(0, endTs - Date.now());
+  const leftMs = Math.max(0, endTs - nowMs);
   const lh = Math.floor(leftMs / 3600000), lm = Math.floor((leftMs % 3600000) / 60000);
   const endStr = new Date(endTs).toLocaleString([], { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
   document.getElementById('total-text').textContent = untilStudy

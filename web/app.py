@@ -96,7 +96,15 @@ def _pid_alive(pid) -> bool:
 
 
 def _pid_is_our_run(pid) -> bool:
-    """More than just alive — issue #20: a persisted pid can go stale (the
+    return _pid_identity(pid) is True
+
+
+def _pid_identity(pid):
+    """True: alive and one of our runs. False: gone, or alive but something
+    else. None: alive, but the check itself failed (slow/failed ps) -- not
+    known either way (review 2026-12-08: /api/stop treated that as gone).
+
+    More than just alive — issue #20: a persisted pid can go stale (the
     process it named exited without the state file being cleared yet), and
     the OS can reuse that same pid number for a completely unrelated
     process. Confirm the pid is still actually running one of our entrypoints
@@ -136,6 +144,12 @@ def _pid_is_our_run(pid) -> bool:
         # unchanged, this only reduces how often a merely-slow `ps`
         # triggers it.
         out, _ = proc.communicate(timeout=15)
+        if proc.returncode != 0 or not (out or "").strip():
+            # The check failed (non-zero exit) or gave no command line:
+            # communicate() doesn't raise for that. If the pid is still
+            # alive it's unknown, not "something else" -- callers would
+            # clear a live run (review 2026-12-08).
+            return None if _pid_alive(pid) else False
         # Windows CommandLine comes back with backslashes (issue #31) —
         # normalize before matching so a real Windows run doesn't fail its
         # own identity check.
@@ -168,7 +182,8 @@ def _pid_is_our_run(pid) -> bool:
         # is ours). Couldn't verify == treat it as not ours — worst case is
         # an inconvenience (re-attach/Stop silently no-ops on a genuinely
         # good run), never "sent a kill signal to an unrelated process".
-        return False
+        # None, not False: callers that clear state must not read it as gone.
+        return None
 
 
 def _run_already_active() -> bool:
@@ -178,14 +193,25 @@ def _run_already_active() -> bool:
     is still a live process (issue #16: /api/start's guard previously
     only checked `proc`, so Start could spawn a second automation
     process onto the same device after a server restart)."""
+    return _run_activity() is not None
+
+
+def _run_activity():
+    """"active": a run is going. "unknown": a re-attached pid is alive but
+    its identity check failed -- it may be our run, so it blocks a Start
+    too (review 2026-12-08: a ps timeout let a second run start on the same
+    phone). None: nothing running."""
     proc = _state["proc"]
     if proc and proc.poll() is None:
-        return True
+        return "active"
     pid = _state.get("pid")
+    if not pid:
+        return None
     # Identity-checked, not just alive (issue #33 — same reasoning as
     # #20/#30): a stale/reused pid must not block a legitimate Start by
     # looking like an already-active run.
-    return bool(pid and _pid_is_our_run(pid))
+    ident = _pid_identity(pid)
+    return "active" if ident is True else "unknown" if ident is None else None
 
 
 def _append_run_event(out_dir: str, name: str, data: dict) -> None:
@@ -1076,6 +1102,7 @@ def api_status():
         start_ts = _state["start_ts"]
         stopping = _state.get("stopping", False)
         running  = bool(proc and proc.poll() is None) and not stopping
+        pid_confirmed_dead = False
 
         # Re-attached run (server restarted; no Popen handle, pid only) --
         # skipped entirely while a Stop is in progress: /api/stop's own
@@ -1088,7 +1115,11 @@ def api_status():
             if _pid_is_our_run(_state["pid"]):
                 running = True
             elif not _pid_alive(_state["pid"]):
+                # The re-attached run is gone. Remember that for this
+                # response: start_ts and the old events below must not
+                # bring it back as running (review 2026-12-08, P2).
                 _state["pid"] = None
+                pid_confirmed_dead = True
                 _clear_run_state()
             # else: alive but unverified this poll (slow/blocked `ps`) --
             # keep the pid and the file; the next poll checks again.
@@ -1109,7 +1140,7 @@ def api_status():
         # terminal event was logged (issue #21: a SIGKILL/segfault skips
         # both run_complete and run_failed, so _terminal_event() alone
         # can't tell "still running" from "died without a trace").
-        proc_confirmed_dead = bool(proc and proc.poll() is not None)
+        proc_confirmed_dead = bool(proc and proc.poll() is not None) or pid_confirmed_dead
         terminal = _terminal_event(events) if events else None
         # A terminal event means the run is functionally done even if the
         # OS process hasn't exited yet — e.g. #34's class of
@@ -1131,13 +1162,14 @@ def api_status():
         if not running and not stopping and not proc_confirmed_dead and events and (proc or start_ts):
             if terminal is None:
                 running = True
-        elif proc_confirmed_dead and terminal is None and out_dir:
+        elif proc_confirmed_dead and terminal is None and out_dir and not stopping:
             # Record the abnormal exit so it shows up in the report/log
             # instead of silently vanishing with no trace.
             synthetic = {
                 "ts": datetime.datetime.now().isoformat(timespec="seconds"),
                 "event": "run_failed",
-                "data": {"error": f"process exited unexpectedly (code {proc.poll()})"},
+                "data": {"error": "process exited unexpectedly (code "
+                                  f"{proc.poll() if proc else 'unknown'})"},
             }
             try:
                 with open(Path(out_dir) / "events.jsonl", "a", encoding="utf-8") as f:
@@ -1145,6 +1177,7 @@ def api_status():
                 events.append(synthetic)
             except Exception:
                 pass
+            terminal = "run_failed"
         elif proc_confirmed_dead and terminal is not None:
             # issue #20: this tracked run genuinely finished (naturally or
             # crashed-then-logged) — clear the persisted pid pointer now
@@ -1154,12 +1187,31 @@ def api_status():
             _clear_run_state()
         exit_code = proc.poll() if proc else None
 
+        # One verdict for the page (review 2026-12-08, P1): the terminal
+        # event decides the result, not the exit code -- the process can
+        # still be tearing down after run_complete (exit_code None), which
+        # the page used to show as Failed and then stop polling.
+        if terminal in ("run_complete", "run_ended_study_complete"):
+            outcome = "complete"
+        elif terminal == "run_failed":
+            outcome = "failed"
+        elif stopping:
+            outcome = None
+        elif proc_confirmed_dead:
+            outcome = "failed"
+        else:
+            outcome = None
+        finishing = (terminal is not None and not proc_confirmed_dead
+                     and (bool(proc and proc.poll() is None) or bool(_state.get("pid"))))
+
         return jsonify({
             "running":   running,
             # Separate from running: the run is still cleaning up after a Stop
             # (app-log capture, device settings restore). The page shows
             # "Stopping…" with Stop disabled until this clears.
             "stopping":  bool(stopping),
+            "finishing": finishing,
+            "outcome":   outcome,
             "exit_code": exit_code,
             "appium":    appium_ok(),
             "events":    events,
@@ -1169,7 +1221,11 @@ def api_status():
 @app.route("/api/start", methods=["POST"])
 def api_start():
     with _lock:
-        if _run_already_active():
+        activity = _run_activity()
+        if activity == "unknown":
+            return jsonify({"error": "Couldn't confirm whether the previous test is still "
+                                     "running (process check failed). Try again in a moment."}), 503
+        if activity:
             return jsonify({"error": "Already running."}), 400
 
         data     = request.json or {}
@@ -1351,28 +1407,53 @@ def api_stop():
         proc = _state["proc"]
         pid = _state.get("pid")
         use_proc = bool(proc and proc.poll() is None)
-        use_pid = (not use_proc) and pid and _pid_is_our_run(pid)
+        ident = _pid_identity(pid) if (not use_proc and pid) else False
+        use_pid = ident is True
+        if ident is None:
+            # Re-attached pid is alive but `ps` couldn't confirm it's our run
+            # (slow/failed ps): no signal is sent, so nothing was stopped.
+            # Keep tracking it and say so instead of clearing the run and
+            # answering ok (review 2026-12-08, P1).
+            return jsonify({"ok": False, "error": "couldn't confirm the test process "
+                            "(process check failed) — nothing was stopped; try again"}), 503
         _state["stopping"] = True
 
-    if use_proc:
-        proc.terminate()
-        try:
-            proc.wait(timeout=150)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-    elif use_pid:
-        # Re-attached run (no Popen handle): same SIGTERM → wait → SIGKILL.
-        # Identity-checked (not just alive) — issue #20: a stale pid must
-        # never get a kill signal meant for a run that already ended.
-        try:
+    error = None
+    try:
+        if use_proc:
+            proc.terminate()
+            try:
+                proc.wait(timeout=150)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=10)
+        elif use_pid:
+            # Re-attached run (no Popen handle): same SIGTERM → wait → SIGKILL.
+            # Identity-checked (not just alive) — issue #20: a stale pid must
+            # never get a kill signal meant for a run that already ended.
             os.kill(pid, signal.SIGTERM)
             deadline = time.time() + 150
             while time.time() < deadline and _pid_alive(pid):
                 time.sleep(0.5)
             if _pid_alive(pid):
                 os.kill(pid, signal.SIGKILL)
-        except Exception:
-            pass
+                deadline = time.time() + 10
+                while time.time() < deadline and _pid_alive(pid):
+                    time.sleep(0.5)
+    except Exception as e:
+        error = str(e) or type(e).__name__
+
+    # Only a process that is gone counts as stopped. Still alive (a signal
+    # failed, kill() raised, the wait ran out): keep proc/pid so the page
+    # keeps showing it, drop "stopping" so Stop can be tried again, and
+    # answer not-ok (review 2026-12-08, P1/P2: the old path cleared the run
+    # and said ok, or left "stopping" set forever after an exception).
+    still_alive = bool((use_proc and proc.poll() is None) or (use_pid and _pid_alive(pid)))
+    if still_alive:
+        with _lock:
+            _state["stopping"] = False
+        msg = "the test process is still running" + (f" ({error})" if error else "")
+        return jsonify({"ok": False, "error": msg + " — try Stop again"}), 500
 
     with _lock:
         _state["proc"]     = None
