@@ -96,7 +96,15 @@ def _pid_alive(pid) -> bool:
 
 
 def _pid_is_our_run(pid) -> bool:
-    """More than just alive — issue #20: a persisted pid can go stale (the
+    return _pid_identity(pid) is True
+
+
+def _pid_identity(pid):
+    """True: alive and one of our runs. False: gone, or alive but something
+    else. None: alive, but the check itself failed (slow/failed ps) -- not
+    known either way (review 2026-12-08: /api/stop treated that as gone).
+
+    More than just alive — issue #20: a persisted pid can go stale (the
     process it named exited without the state file being cleared yet), and
     the OS can reuse that same pid number for a completely unrelated
     process. Confirm the pid is still actually running one of our entrypoints
@@ -168,7 +176,8 @@ def _pid_is_our_run(pid) -> bool:
         # is ours). Couldn't verify == treat it as not ours — worst case is
         # an inconvenience (re-attach/Stop silently no-ops on a genuinely
         # good run), never "sent a kill signal to an unrelated process".
-        return False
+        # None, not False: callers that clear state must not read it as gone.
+        return None
 
 
 def _run_already_active() -> bool:
@@ -1377,28 +1386,53 @@ def api_stop():
         proc = _state["proc"]
         pid = _state.get("pid")
         use_proc = bool(proc and proc.poll() is None)
-        use_pid = (not use_proc) and pid and _pid_is_our_run(pid)
+        ident = _pid_identity(pid) if (not use_proc and pid) else False
+        use_pid = ident is True
+        if ident is None:
+            # Re-attached pid is alive but `ps` couldn't confirm it's our run
+            # (slow/failed ps): no signal is sent, so nothing was stopped.
+            # Keep tracking it and say so instead of clearing the run and
+            # answering ok (review 2026-12-08, P1).
+            return jsonify({"ok": False, "error": "couldn't confirm the test process "
+                            "(process check failed) — nothing was stopped; try again"}), 503
         _state["stopping"] = True
 
-    if use_proc:
-        proc.terminate()
-        try:
-            proc.wait(timeout=150)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-    elif use_pid:
-        # Re-attached run (no Popen handle): same SIGTERM → wait → SIGKILL.
-        # Identity-checked (not just alive) — issue #20: a stale pid must
-        # never get a kill signal meant for a run that already ended.
-        try:
+    error = None
+    try:
+        if use_proc:
+            proc.terminate()
+            try:
+                proc.wait(timeout=150)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=10)
+        elif use_pid:
+            # Re-attached run (no Popen handle): same SIGTERM → wait → SIGKILL.
+            # Identity-checked (not just alive) — issue #20: a stale pid must
+            # never get a kill signal meant for a run that already ended.
             os.kill(pid, signal.SIGTERM)
             deadline = time.time() + 150
             while time.time() < deadline and _pid_alive(pid):
                 time.sleep(0.5)
             if _pid_alive(pid):
                 os.kill(pid, signal.SIGKILL)
-        except Exception:
-            pass
+                deadline = time.time() + 10
+                while time.time() < deadline and _pid_alive(pid):
+                    time.sleep(0.5)
+    except Exception as e:
+        error = str(e) or type(e).__name__
+
+    # Only a process that is gone counts as stopped. Still alive (a signal
+    # failed, kill() raised, the wait ran out): keep proc/pid so the page
+    # keeps showing it, drop "stopping" so Stop can be tried again, and
+    # answer not-ok (review 2026-12-08, P1/P2: the old path cleared the run
+    # and said ok, or left "stopping" set forever after an exception).
+    still_alive = bool((use_proc and proc.poll() is None) or (use_pid and _pid_alive(pid)))
+    if still_alive:
+        with _lock:
+            _state["stopping"] = False
+        msg = "the test process is still running" + (f" ({error})" if error else "")
+        return jsonify({"ok": False, "error": msg + " — try Stop again"}), 500
 
     with _lock:
         _state["proc"]     = None
