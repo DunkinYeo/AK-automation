@@ -1066,9 +1066,12 @@ async function init() {
   } else if (s.running) {
     syncFormToRunningSession(s.events);
     setUIRunning(true); startPolling();
+  } else if (s.finishing) {
+    showFinishing(s); startPolling();
   } else {
-    if (s.outcome || (s.exit_code !== null && s.exit_code !== undefined)) showFinished(finishCode(s));
     setUIRunning(false);  // also seeds the standalone capture-logs button state from the device list just loaded
+    // After setUIRunning, which sets the chip to Idle and hid the result.
+    if (s.outcome || (s.exit_code !== null && s.exit_code !== undefined)) showFinished(finishCode(s));
   }
   restoreFields();
 }
@@ -1599,8 +1602,10 @@ async function poll() {
     syncFormToRunningSession(s.events);
   } else if (_stopRequested) {
     // this tab's own Stop request is still open; stopTest() finishes the UI
+  } else if (s.finishing) {
+    showFinishing(s);         // result shown; Start held until cleanup ends
   } else if (pollTimer) {
-    resetStopBtn();
+    resetStopBtn(); _finishingShown = false;
     stopPolling(); setUIRunning(false); showFinished(finishCode(s));
     _formSyncedToRun = false;
   }
@@ -1608,6 +1613,24 @@ async function poll() {
 
 // The server's terminal-event verdict wins over the exit code: the process
 // can still be tearing down after run_complete (exit_code null).
+// The run logged its end but its process is still cleaning up (app-log
+// capture, settings restore): show the result now, but keep Start (and the
+// standalone log capture, which needs the phone) off and keep polling until
+// the server drops `finishing` -- a Start now is refused as "Already
+// running" (review 2026-12-08, P2).
+function showFinishing(s) {
+  if (!_finishingShown) {
+    setUIRunning(false);
+    _finishingShown = true;
+  }
+  showFinished(finishCode(s));
+  document.getElementById('start-btn').disabled = true;
+  setCaptureLogsEnabled(false, 'The run is still finishing');
+  const chip = document.getElementById('run-chip');
+  chip.textContent += ' · finishing…';
+}
+let _finishingShown = false;
+
 function finishCode(s) {
   if (s.outcome === 'complete') return 0;
   if (s.exit_code !== null && s.exit_code !== undefined) return s.exit_code;
