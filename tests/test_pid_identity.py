@@ -138,6 +138,8 @@ def test_windows_backslash_command_line_is_matched():
     main_py = str(fake_root / "src" / "main.py")
 
     class _FakeProc:
+        returncode = 0  # a real Popen has it after communicate()
+
         def communicate(self, timeout=None):
             return (f'"C:\\Python313\\python.exe" "{main_py}" '
                     f'--config "{fake_root}\\config\\_web_run.yaml"\r\n', "")
@@ -155,6 +157,8 @@ def test_windows_unrelated_process_is_rejected():
     fake_root = PureWindowsPath("C:\\Users\\tester\\AK-automation")
 
     class _FakeProc:
+        returncode = 0  # a real Popen has it after communicate()
+
         def communicate(self, timeout=None):
             return ('"C:\\Windows\\System32\\notepad.exe"\r\n', "")
         def kill(self): pass
@@ -178,6 +182,8 @@ def test_windows_different_installation_src_main_py_is_rejected():
     other_main_py = str(other_root / "src" / "main.py")
 
     class _FakeProc:
+        returncode = 0  # a real Popen has it after communicate()
+
         def communicate(self, timeout=None):
             return (f'"C:\\Python313\\python.exe" "{other_main_py}"\r\n', "")
         def kill(self): pass
@@ -204,6 +210,8 @@ def test_pid_check_subprocess_timeout_widened_to_15s():
     captured = {}
 
     class _FakeProc:
+        returncode = 0  # a real Popen has it after communicate()
+
         def communicate(self, timeout=None):
             captured["timeout"] = timeout
             return ("", "")
