@@ -354,13 +354,46 @@ def _refresh_summary_html_if_exists(out_dir: str) -> None:
         pass
 
 
-def _persist_run_state(pid: int, start_ts: float, out_dir: str | None = None) -> None:
+def _write_json_atomic(path: Path, data: dict) -> bool:
+    """Temp file + fsync + replace; True if it's on disk. A half-written
+    file never replaces a good one, and a failure is reported."""
+    tmp = path.with_name(path.name + ".tmp")
     try:
-        _RUN_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        _RUN_STATE_FILE.write_text(json.dumps(
-            {"pid": pid, "start_ts": start_ts, "out_dir": out_dir}))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(json.dumps(data))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        return True
     except Exception:
-        pass
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        return False
+
+
+def _stop_spawned(proc, term_wait=15, kill_wait=5) -> bool:
+    """Take down a process this server just spawned; True once it has
+    exited. Failures aren't swallowed into "stopped": the caller keeps
+    tracking a process that is still alive."""
+    for action, wait in ((proc.terminate, term_wait), (proc.kill, kill_wait)):
+        try:
+            action()
+            proc.wait(timeout=wait)
+        except Exception:
+            pass
+        if proc.poll() is not None:
+            return True
+    return proc.poll() is not None
+
+
+def _persist_run_state(pid: int, start_ts: float, out_dir: str | None = None) -> bool:
+    """True if saved. Without this file a web restart can't find the run
+    (review 2026-12-10, P2: errors were ignored and Start said ok)."""
+    return _write_json_atomic(_RUN_STATE_FILE,
+                              {"pid": pid, "start_ts": start_ts, "out_dir": out_dir})
 
 
 def _clear_run_state() -> None:
@@ -451,22 +484,9 @@ def _persist_reg_state(pid, device, run_id, run_dir, start_ts) -> bool:
     regression. A failure is reported, not swallowed -- without the file a
     web restart forgets the running regression and frees its phone
     (review 2026-12-10, P2)."""
-    tmp = _REG_STATE_FILE.with_name(_REG_STATE_FILE.name + ".tmp")
-    try:
-        _REG_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.write(json.dumps({"pid": pid, "device": device, "run_id": run_id,
-                                "run_dir": str(run_dir), "start_ts": start_ts}))
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, _REG_STATE_FILE)
-        return True
-    except Exception:
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
-        return False
+    return _write_json_atomic(_REG_STATE_FILE, {
+        "pid": pid, "device": device, "run_id": run_id,
+        "run_dir": str(run_dir), "start_ts": start_ts})
 
 
 def _clear_reg_state_file(run_id) -> None:
@@ -1598,6 +1618,13 @@ def api_status():
 
 def _start_activity_error():
     """The Start refusal for a run already going, or None. Call with _lock held."""
+    if _state.get("stopping"):
+        # The previous run's process can exit before Stop has finished its
+        # cleanup (state, recovery file, device restore). A Start in that
+        # gap -- another tab -- was then wiped by that cleanup and ran on
+        # the phone untracked (review 2026-12-10, P1).
+        return jsonify({"error": "The previous test is still stopping. "
+                                 "Start again once it has stopped."}), 409
     activity = _run_activity()
     if activity == "unknown":
         return jsonify({"error": "Couldn't confirm whether the previous test is still "
@@ -1736,6 +1763,11 @@ def api_start():
             yaml.dump(cfg, f, allow_unicode=True, default_flow_style=False)
 
         start_ts = time.time()
+        # Recovery file writable? Checked before spawning (pid None: boot
+        # drops such a file).
+        if not _persist_run_state(None, start_ts):
+            return jsonify({"error": f"Couldn't write {_RUN_STATE_FILE} (disk full or no "
+                                     "permission). Test not started."}), 500
         _state["start_ts"] = start_ts
         _state["out_dir"]  = None
         mode_flag = "--main-ios" if platform == "ios" else "--main"
@@ -1749,7 +1781,22 @@ def api_start():
             cwd=str(ROOT),
         )
         _state["pid"] = _state["proc"].pid
-        _persist_run_state(_state["proc"].pid, start_ts)
+        if not _persist_run_state(_state["proc"].pid, start_ts):
+            # Untracked after a web restart = a phone that looks free while
+            # this drives it. Take it down; if that fails, keep tracking it.
+            proc = _state["proc"]
+            if _stop_spawned(proc):
+                _state["proc"] = None
+                _state["pid"] = None
+                _state["start_ts"] = None
+                _clear_run_state()
+                return jsonify({"error": f"Couldn't save the test's recovery file "
+                                         f"{_RUN_STATE_FILE}; it was stopped. Check disk "
+                                         "space and permissions."}), 500
+            return jsonify({"error": f"Couldn't save the test's recovery file "
+                                     f"{_RUN_STATE_FILE}, and couldn't stop the test: it is "
+                                     "still running and tracked until this server restarts. "
+                                     "Stop it from the dashboard."}), 500
         _clear_interval_override()
         return jsonify({"ok": True})
 
@@ -1885,14 +1932,20 @@ def api_stop():
         return jsonify({"ok": False, "error": msg + " — try Stop again"}), 500
 
     with _lock:
-        _state["proc"]     = None
-        _state["start_ts"] = None
-        _state["out_dir"]  = None
-        _state["pid"]      = None
+        # Only the run this Stop was for. Start is refused while stopping,
+        # but if anything else replaced the run meanwhile, its state, file
+        # and device settings are not ours to clear.
+        ours = _state["proc"] is proc and _state.get("pid") == pid
+        if ours:
+            _state["proc"]     = None
+            _state["start_ts"] = None
+            _state["out_dir"]  = None
+            _state["pid"]      = None
         _state["stopping"] = False
-    _clear_run_state()
-    _clear_interval_override()
-    _screen_timeout_backstop()
+    if ours:
+        _clear_run_state()
+        _clear_interval_override()
+        _screen_timeout_backstop()
     return jsonify({"ok": True})
 
 
@@ -2068,24 +2121,25 @@ def _regression_start():
         # Outlives a web restart, so the next server still knows this phone
         # is taken (review 2026-12-10, P1).
         saved = _persist_reg_state(proc.pid, device, run_id, run_dir, start_ts)
-        if not saved:
-            _reg_state.update({"proc": None, "pid": None, "run_id": None, "device": ""})
-            _clear_reg_state_file(run_id)
     if not saved:
         # Untracked after a restart = a phone that looks free while this
-        # drives it. Take it down and say the start failed.
-        try:
-            proc.terminate()
-            proc.wait(timeout=10)
-        except Exception:
-            try:
-                proc.kill()
-                proc.wait(timeout=5)
-            except Exception:
-                pass
+        # drives it. Take it down -- and keep it (and its phone) tracked
+        # until it has really exited: clearing first and ignoring a failed
+        # kill let the next test onto a phone still in use (review
+        # 2026-12-10, P2).
+        if _stop_spawned(proc, term_wait=10):
+            with _reg_lock:
+                if _reg_state.get("run_id") == run_id:
+                    _reg_state.update({"proc": None, "pid": None, "run_id": None, "device": ""})
+                    _clear_reg_state_file(run_id)
+            return jsonify({"error": f"Couldn't save the regression's recovery file "
+                                     f"{_REG_STATE_FILE}; it was stopped. Check disk space "
+                                     "and permissions."}), 500
+        threading.Thread(target=_stream_reg_output, args=(proc, run_id, run_dir),
+                         daemon=True).start()
         return jsonify({"error": f"Couldn't save the regression's recovery file "
-                                 f"{_REG_STATE_FILE}; it was stopped. Check disk space "
-                                 "and permissions."}), 500
+                                 f"{_REG_STATE_FILE}, and couldn't stop it: it is still "
+                                 "running and its phone stays taken."}), 500
 
     threading.Thread(target=_stream_reg_output, args=(proc, run_id, run_dir), daemon=True).start()
     return jsonify({"ok": True})
