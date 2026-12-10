@@ -36,19 +36,56 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
     timeout-minutes: 10
     steps:
+      # A push to main that is a merged PR with exactly the files the PR's
+      # last commit had, and this workflow passed on that commit: the same
+      # code was already tested, so skip the repeat (Actions budget,
+      # 2026-12-10). A direct push, or a merge after main moved on, runs.
+      - name: Already tested in its PR?
+        id: pr
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          pr_head=$(gh api "repos/$REPO/commits/$SHA/pulls" \
+            --jq '[.[] | select(.merged_at != null and .base.ref == "main")][0].head.sha // empty' 2>/dev/null) || pr_head=""
+          case "$pr_head" in
+            *[!0-9a-f]*|"") echo "Not from a merged PR: running the tests."; exit 0 ;;
+          esac
+          want=$(gh api "repos/$REPO/commits/$SHA" --jq .commit.tree.sha 2>/dev/null) || want=""
+          have=$(gh api "repos/$REPO/commits/$pr_head" --jq .commit.tree.sha 2>/dev/null) || have=""
+          if [ -z "$want" ] || [ "$want" != "$have" ]; then echo "Files differ from the PR's last commit $pr_head: running the tests."; exit 0; fi
+          ok=$(gh api "repos/$REPO/actions/workflows/test.yml/runs?head_sha=$pr_head&status=success&per_page=1" \
+            --jq .total_count 2>/dev/null) || ok=0
+          if [ "${ok:-0}" -gt 0 ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "PR commit $pr_head passed this workflow with the same files: not running it again."
+          else
+            echo "No passing run for $pr_head: running the tests."
+          fi
+
       - uses: actions/checkout@v4
+        if: steps.pr.outputs.skip != 'true'
 
       - uses: actions/setup-python@v5
+        if: steps.pr.outputs.skip != 'true'
         with:
           python-version: '3.13'
 
       - name: Install dependencies
+        if: steps.pr.outputs.skip != 'true'
         run: |
           python -m venv .venv-test
           .venv-test/bin/pip install --upgrade pip
           .venv-test/bin/pip install -r requirements.txt
 
       - name: Run tests
+        if: steps.pr.outputs.skip != 'true'
         run: .venv-test/bin/pytest tests/ -v
