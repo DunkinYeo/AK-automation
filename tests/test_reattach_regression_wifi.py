@@ -71,7 +71,8 @@ def clean_state(monkeypatch, tmp_path):
     for k, v in {"proc": None, "pid": None, "start_ts": None, "out_dir": None,
                  "stopping": False}.items():
         monkeypatch.setitem(app_mod._state, k, v)
-    for k, v in {"proc": None, "starting": False, "device": ""}.items():
+    for k, v in {"proc": None, "starting": False, "device": "", "pid": None,
+                 "run_id": None}.items():
         monkeypatch.setitem(app_mod._reg_state, k, v)
     state_file = tmp_path / "web_run_state.json"
     monkeypatch.setattr(app_mod, "_RUN_STATE_FILE", state_file)
@@ -113,8 +114,9 @@ def _quiet_regression(monkeypatch, tmp_path):
     """Popen spawns nothing; output files go to tmp."""
     monkeypatch.setattr(app_mod, "ROOT", tmp_path)
     (tmp_path / "config").mkdir()
-    monkeypatch.setattr(app_mod, "REG_RESULT_JSON", str(tmp_path / "reg.json"))
-    monkeypatch.setattr(app_mod, "_stream_reg_output", lambda proc: None)
+    monkeypatch.setattr(app_mod, "REG_RUNS_DIR", tmp_path / "regression_runs")
+    monkeypatch.setattr(app_mod, "_REG_STATE_FILE", tmp_path / "web_reg_state.json")
+    monkeypatch.setattr(app_mod, "_stream_reg_output", lambda *a: None)
 
 
 def test_two_quick_regression_starts_spawn_one(monkeypatch, tmp_path, clean_state):
