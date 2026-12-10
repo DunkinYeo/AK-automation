@@ -443,15 +443,30 @@ def _reg_activity():
     return "active" if ident is True else "unknown" if ident is None else None
 
 
-def _persist_reg_state(pid, device, run_id, run_dir, start_ts) -> None:
-    """Call with _reg_lock held (so it can't interleave with a clear)."""
+def _persist_reg_state(pid, device, run_id, run_dir, start_ts) -> bool:
+    """Write the recovery file; True if it's on disk. Call with _reg_lock
+    held (so it can't interleave with a clear).
+
+    Atomic (temp file + replace): a half-written file reads as no
+    regression. A failure is reported, not swallowed -- without the file a
+    web restart forgets the running regression and frees its phone
+    (review 2026-12-10, P2)."""
+    tmp = _REG_STATE_FILE.with_name(_REG_STATE_FILE.name + ".tmp")
     try:
         _REG_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        _REG_STATE_FILE.write_text(json.dumps(
-            {"pid": pid, "device": device, "run_id": run_id, "run_dir": str(run_dir),
-             "start_ts": start_ts}))
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"pid": pid, "device": device, "run_id": run_id,
+                                "run_dir": str(run_dir), "start_ts": start_ts}))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, _REG_STATE_FILE)
+        return True
     except Exception:
-        pass
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        return False
 
 
 def _clear_reg_state_file(run_id) -> None:
@@ -1812,7 +1827,8 @@ def api_stop():
         proc = _state["proc"]
         pid = _state.get("pid")
         use_proc = bool(proc and proc.poll() is None)
-        ident = _identity_since(pid, _state.get("start_ts")) if (not use_proc and pid) else False
+        since = _state.get("start_ts")
+        ident = _identity_since(pid, since) if (not use_proc and pid) else False
         use_pid = ident is True
         if ident is None:
             # Re-attached pid is alive but `ps` couldn't confirm it's our run
@@ -1836,15 +1852,22 @@ def api_stop():
             # Re-attached run (no Popen handle): same SIGTERM → wait → SIGKILL.
             # Identity-checked (not just alive) — issue #20: a stale pid must
             # never get a kill signal meant for a run that already ended.
+            # Re-checked while waiting and right before SIGKILL too: in the
+            # 150 s wait the run can exit and its pid be reused, and the old
+            # loop then force-killed whatever had the number (review
+            # 2026-12-10, P1).
             os.kill(pid, signal.SIGTERM)
             deadline = time.time() + 150
-            while time.time() < deadline and _pid_alive(pid):
+            while time.time() < deadline and _stop_target_alive(pid, since):
                 time.sleep(0.5)
-            if _pid_alive(pid):
-                os.kill(pid, signal.SIGKILL)
-                deadline = time.time() + 10
-                while time.time() < deadline and _pid_alive(pid):
-                    time.sleep(0.5)
+            if _stop_target_alive(pid, since):
+                if _identity_since(pid, since) is True:
+                    os.kill(pid, signal.SIGKILL)
+                    deadline = time.time() + 10
+                    while time.time() < deadline and _stop_target_alive(pid, since):
+                        time.sleep(0.5)
+                else:
+                    error = "couldn't confirm the process before force-killing it"
     except Exception as e:
         error = str(e) or type(e).__name__
 
@@ -1853,7 +1876,8 @@ def api_stop():
     # keeps showing it, drop "stopping" so Stop can be tried again, and
     # answer not-ok (review 2026-12-08, P1/P2: the old path cleared the run
     # and said ok, or left "stopping" set forever after an exception).
-    still_alive = bool((use_proc and proc.poll() is None) or (use_pid and _pid_alive(pid)))
+    still_alive = bool((use_proc and proc.poll() is None)
+                       or (use_pid and _stop_target_alive(pid, since)))
     if still_alive:
         with _lock:
             _state["stopping"] = False
@@ -1870,6 +1894,15 @@ def api_stop():
     _clear_interval_override()
     _screen_timeout_backstop()
     return jsonify({"ok": True})
+
+
+def _stop_target_alive(pid, since) -> bool:
+    """The re-attached run Stop signalled is still there: alive, and not a
+    different process that got its pid. Unknown counts as there -- Stop
+    then reports failure instead of clearing a run that may be live."""
+    if not _pid_alive(pid):
+        return False
+    return _identity_since(pid, since) is not False
 
 
 def _clear_interval_override():
@@ -1997,8 +2030,17 @@ def _regression_start():
     run_id = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     run_dir = REG_RUNS_DIR / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
-    log_f = open(run_dir / "log.txt", "w", encoding="utf-8")
     start_ts = time.time()
+    # Can the recovery file be written at all? Checked before spawning, so
+    # a full disk or a read-only folder refuses the start instead of
+    # leaving a regression nobody can find after a restart. (pid None: a
+    # crash before the real write below leaves a file boot just drops.)
+    with _reg_lock:
+        writable = _persist_reg_state(None, device, run_id, run_dir, start_ts)
+    if not writable:
+        return jsonify({"error": f"Couldn't write {_REG_STATE_FILE} (disk full or no "
+                                 "permission). Regression not started."}), 500
+    log_f = open(run_dir / "log.txt", "w", encoding="utf-8")
     try:
         proc = subprocess.Popen(
             _entry_point_cmd("--run-regression", "run_regression.py",
@@ -2025,7 +2067,25 @@ def _regression_start():
         _reg_state["exit_code"] = None
         # Outlives a web restart, so the next server still knows this phone
         # is taken (review 2026-12-10, P1).
-        _persist_reg_state(proc.pid, device, run_id, run_dir, start_ts)
+        saved = _persist_reg_state(proc.pid, device, run_id, run_dir, start_ts)
+        if not saved:
+            _reg_state.update({"proc": None, "pid": None, "run_id": None, "device": ""})
+            _clear_reg_state_file(run_id)
+    if not saved:
+        # Untracked after a restart = a phone that looks free while this
+        # drives it. Take it down and say the start failed.
+        try:
+            proc.terminate()
+            proc.wait(timeout=10)
+        except Exception:
+            try:
+                proc.kill()
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+        return jsonify({"error": f"Couldn't save the regression's recovery file "
+                                 f"{_REG_STATE_FILE}; it was stopped. Check disk space "
+                                 "and permissions."}), 500
 
     threading.Thread(target=_stream_reg_output, args=(proc, run_id, run_dir), daemon=True).start()
     return jsonify({"ok": True})

@@ -237,6 +237,6 @@ def test_clear_and_persist_are_serialized_by_the_lock(monkeypatch, st):
     monkeypatch.setattr(app_mod, "_stream_reg_output", lambda *a: None)
     assert app_mod.app.test_client().post("/api/regression/start",
                                           json={"device": "R58"}).status_code == 200
-    assert seen == [True, True]
+    assert seen == [True, True, True]          # clear, pre-spawn check, real write
     saved = json.loads((st / "web_reg_state.json").read_text())
     assert saved["start_ts"] and saved["pid"] == 9
