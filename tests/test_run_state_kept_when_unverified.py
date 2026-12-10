@@ -44,12 +44,24 @@ def test_import_does_not_run_the_reattach_check():
 
 def test_unverifiable_live_pid_keeps_the_file(tmp_path, monkeypatch):
     f = _state_file(tmp_path, monkeypatch, os.getpid())
-    monkeypatch.setattr(app_mod, "_pid_is_our_run", lambda pid: False)  # `ps` failed
+    monkeypatch.setattr(app_mod, "_pid_identity", lambda pid: None)  # `ps` failed
 
     app_mod._load_persisted_run()
 
     assert f.exists()
-    assert app_mod._state["pid"] is None  # not re-attached either
+    # Held in memory too (review 2026-12-09), so Start waits instead of
+    # starting a second run on the same phone.
+    assert app_mod._state["pid"] == os.getpid()
+
+
+def test_live_pid_of_another_process_keeps_the_file_but_isnt_held(tmp_path, monkeypatch):
+    f = _state_file(tmp_path, monkeypatch, os.getpid())
+    monkeypatch.setattr(app_mod, "_pid_identity", lambda pid: False)  # reused pid
+
+    app_mod._load_persisted_run()
+
+    assert f.exists()
+    assert app_mod._state["pid"] is None
 
 
 def test_dead_pid_still_clears_the_file(tmp_path, monkeypatch):
