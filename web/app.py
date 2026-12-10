@@ -100,6 +100,53 @@ _RUN_MODES = ("--main", "--main-ios")
 _REG_MODES = ("--run-regression",)
 
 
+def _pid_start_time(pid):
+    """Epoch seconds the process started, or None if it can't be read."""
+    try:
+        import psutil  # optional; not a declared dependency
+        return float(psutil.Process(int(pid)).create_time())
+    except Exception:
+        pass
+    try:
+        if sys.platform == "win32":
+            cmd = ["powershell", "-NoProfile", "-Command",
+                   f'[DateTimeOffset]::new((Get-CimInstance Win32_Process -Filter '
+                   f'"ProcessId={int(pid)}").CreationDate).ToUnixTimeSeconds()']
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+            out = (r.stdout or "").strip()
+            return float(out) if r.returncode == 0 and out.isdigit() else None
+        r = subprocess.run(["ps", "-p", str(int(pid)), "-o", "lstart="],
+                           capture_output=True, text=True, timeout=15,
+                           env={**os.environ, "LC_ALL": "C"})
+        out = " ".join((r.stdout or "").split())
+        if r.returncode != 0 or not out:
+            return None
+        return time.mktime(time.strptime(out, "%a %b %d %H:%M:%S %Y"))
+    except Exception:
+        return None
+
+
+# A process that started this long after the run was launched can't be it.
+_START_SLACK_SEC = 30
+
+
+def _identity_since(pid, since, modes=_RUN_MODES):
+    """_pid_identity(), but an unknown answer for a process that started
+    after `since` (when the run was launched) is "not ours".
+
+    Review 2026-12-10, P1: an unverifiable pid is held so Start waits --
+    but on Windows a process the dashboard may not read (elevated, another
+    user's, a service) gives an empty command line every time. After a
+    reboot reused the saved pid for such a process, Start, Stop and
+    Regression were refused forever. Its start time is still readable."""
+    ident = _pid_identity(pid) if modes is _RUN_MODES else _pid_identity(pid, modes)
+    if ident is None and since:
+        started = _pid_start_time(pid)
+        if started is not None and started > float(since) + _START_SLACK_SEC:
+            return False
+    return ident
+
+
 def _pid_is_our_run(pid) -> bool:
     return _pid_identity(pid) is True
 
@@ -271,7 +318,7 @@ def _run_activity():
     # Identity-checked, not just alive (issue #33 — same reasoning as
     # #20/#30): a stale/reused pid must not block a legitimate Start by
     # looking like an already-active run.
-    ident = _pid_identity(pid)
+    ident = _identity_since(pid, _state.get("start_ts"))
     return "active" if ident is True else "unknown" if ident is None else None
 
 
@@ -331,7 +378,7 @@ def _load_persisted_run() -> None:
             return
         saved = json.loads(_RUN_STATE_FILE.read_text())
         pid, start_ts = saved.get("pid"), saved.get("start_ts")
-        ident = _pid_identity(pid) if (pid and start_ts) else False
+        ident = _identity_since(pid, start_ts) if (pid and start_ts) else False
         if ident is not False:
             # None: alive, but the identity check failed (ps failed or
             # timed out). Held in memory too, not just kept in the file:
@@ -392,21 +439,25 @@ def _reg_activity():
     pid = _reg_state.get("pid")
     if not pid or _reg_state["proc"] is not None:
         return None
-    ident = _pid_identity(pid, _REG_MODES)
+    ident = _identity_since(pid, _reg_state.get("start_ts"), _REG_MODES)
     return "active" if ident is True else "unknown" if ident is None else None
 
 
-def _persist_reg_state(pid, device, run_id, run_dir) -> None:
+def _persist_reg_state(pid, device, run_id, run_dir, start_ts) -> None:
+    """Call with _reg_lock held (so it can't interleave with a clear)."""
     try:
         _REG_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
         _REG_STATE_FILE.write_text(json.dumps(
-            {"pid": pid, "device": device, "run_id": run_id, "run_dir": str(run_dir)}))
+            {"pid": pid, "device": device, "run_id": run_id, "run_dir": str(run_dir),
+             "start_ts": start_ts}))
     except Exception:
         pass
 
 
 def _clear_reg_state_file(run_id) -> None:
-    """Only if the file still names this run -- a newer run's is kept."""
+    """Only if the file still names this run -- a newer run's is kept.
+    Call with _reg_lock held: read-check-unlink racing a new run's persist
+    could delete the new run's file (review 2026-12-10)."""
     try:
         saved = json.loads(_REG_STATE_FILE.read_text())
         if saved.get("run_id") == run_id:
@@ -430,7 +481,7 @@ def _finish_reg_run(run_id, run_dir, exit_code) -> None:
         _reg_state["exit_code"] = exit_code
         _reg_state["done"] = True
         _reg_state["results"] = results
-    _clear_reg_state_file(run_id)
+        _clear_reg_state_file(run_id)
 
 
 def _tail_reg_log(run_id, run_dir, still_running) -> None:
@@ -439,17 +490,27 @@ def _tail_reg_log(run_id, run_dir, still_running) -> None:
     restarted, and the new server couldn't read it anyway."""
     path = Path(run_dir) / "log.txt"
     pos = 0
+    partial = b""
 
-    def _read_new():
-        nonlocal pos
+    def _read_new(final=False):
+        # Whole lines only: an unbuffered child writes a line's text and its
+        # newline separately, and a read between them split the line and
+        # added a blank one (review 2026-12-10). Binary, so pos is a plain
+        # byte offset.
+        nonlocal pos, partial
         try:
-            with open(path, "r", encoding="utf-8", errors="replace") as f:
+            with open(path, "rb") as f:
                 f.seek(pos)
                 chunk = f.read()
                 pos = f.tell()
         except OSError:
-            return
-        lines = [ln.rstrip() for ln in chunk.splitlines()]
+            chunk = b""
+        data = partial + chunk
+        *complete, partial = data.split(b"\n")
+        if final and partial:
+            complete.append(partial)
+            partial = b""
+        lines = [ln.decode("utf-8", "replace").rstrip("\r") for ln in complete]
         if lines:
             with _reg_lock:
                 if _reg_state.get("run_id") == run_id:
@@ -458,7 +519,7 @@ def _tail_reg_log(run_id, run_dir, still_running) -> None:
     while still_running():
         _read_new()
         time.sleep(0.5)
-    _read_new()
+    _read_new(final=True)
 
 
 def _stream_reg_output(proc, run_id, run_dir):
@@ -466,10 +527,21 @@ def _stream_reg_output(proc, run_id, run_dir):
     _finish_reg_run(run_id, run_dir, proc.wait())
 
 
-def _watch_reattached_reg(pid, run_id, run_dir):
-    # Alive is enough here (cheap, polled twice a second); whether the pid
-    # is really ours is re-checked by _reg_activity() on every status poll.
-    _tail_reg_log(run_id, run_dir, lambda: _pid_alive(pid))
+def _watch_reattached_reg(pid, run_id, run_dir, since=None):
+    # Alive is checked every poll (cheap); identity every ~10s, so a pid
+    # reused after the regression ended ends the watch instead of holding
+    # it forever (review 2026-12-10).
+    polls = 0
+
+    def still_running():
+        nonlocal polls
+        polls += 1
+        if not _pid_alive(pid):
+            return False
+        if polls % 20 == 0 and _identity_since(pid, since, _REG_MODES) is False:
+            return False
+        return True
+    _tail_reg_log(run_id, run_dir, still_running)
     with _reg_lock:
         if _reg_state.get("run_id") == run_id:
             _reg_state["pid"] = None
@@ -484,16 +556,27 @@ def _load_persisted_reg() -> None:
             return
         saved = json.loads(_REG_STATE_FILE.read_text())
         pid, run_id, run_dir = saved.get("pid"), saved.get("run_id"), saved.get("run_dir")
-        ident = _pid_identity(pid, _REG_MODES) if (pid and run_id and run_dir) else False
+        since = saved.get("start_ts")
+        ident = _identity_since(pid, since, _REG_MODES) if (pid and run_id and run_dir) else False
         if ident is False:
-            if not (pid and _pid_alive(pid)):
+            # Gone, or the pid now belongs to something else: either way the
+            # regression has ended. Show its results if it left any, and
+            # drop the file (kept before, so a reused pid held it forever).
+            if run_id and run_dir:
+                with _reg_lock:
+                    _reg_state.update({"proc": None, "pid": None, "run_id": run_id,
+                                       "device": "", "log": []})
+                _finish_reg_run(run_id, run_dir, None)
+            try:
                 _REG_STATE_FILE.unlink()
+            except OSError:
+                pass
             return
         with _reg_lock:
             _reg_state.update({"proc": None, "pid": int(pid), "device": saved.get("device") or "",
-                               "run_id": run_id, "log": [], "results": None,
+                               "run_id": run_id, "start_ts": since, "log": [], "results": None,
                                "done": False, "exit_code": None})
-        threading.Thread(target=_watch_reattached_reg, args=(int(pid), run_id, run_dir),
+        threading.Thread(target=_watch_reattached_reg, args=(int(pid), run_id, run_dir, since),
                          daemon=True).start()
         print(f"[reg-state] Regression pid={pid} still running"
               f"{'' if ident else ' (unverified)'}; its phone stays taken", flush=True)
@@ -912,7 +995,8 @@ def _kill_proc():
         # screen-timeout backstop below by looking like a live run.
         # Unknown (check failed) counts as alive: resetting the timeout
         # under a live run is the worse mistake.
-        run_alive = bool(_state.get("pid") and _pid_identity(_state["pid"]) is not False)
+        run_alive = bool(_state.get("pid")
+                         and _identity_since(_state["pid"], _state.get("start_ts")) is not False)
     # Same backstop as /api/stop: web-server restart/shutdown that takes the
     # run down with it must not leave the 24h marker on the device. Skipped
     # while a run is still alive — resetting the timeout under a live run
@@ -1043,6 +1127,10 @@ def _wifi_target(device: str, wifi_addr: str):
     address typed in, the old code connected to B but kept A as the
     target, so the test ran on the wrong phone. Checked before connecting:
     the typed address must be the picked phone, or the run is refused."""
+    if ":" not in wifi_addr:
+        # adb connect lists a bare IP as ip:5555; Appium needs that exact
+        # name as the udid (review 2026-12-10).
+        wifi_addr = f"{wifi_addr}:5555"
     if not device or device == wifi_addr:
         return wifi_addr, None
     host = wifi_addr.split(":", 1)[0]
@@ -1493,42 +1581,76 @@ def api_status():
         })
 
 
+def _start_activity_error():
+    """The Start refusal for a run already going, or None. Call with _lock held."""
+    activity = _run_activity()
+    if activity == "unknown":
+        return jsonify({"error": "Couldn't confirm whether the previous test is still "
+                                 "running (process check failed). Try again in a moment."}), 503
+    if activity:
+        return jsonify({"error": "Already running."}), 400
+    return None
+
+
+def _reg_snapshot():
+    """What a Start's regression check depends on. Call with _reg_lock held."""
+    proc = _reg_state.get("proc")
+    return (bool(_reg_state.get("starting")), _reg_state.get("run_id"),
+            _reg_state.get("pid"), _reg_proc_running(proc), _reg_state.get("device") or "")
+
+
 @app.route("/api/start", methods=["POST"])
 def api_start():
     with _lock:
-        activity = _run_activity()
-        if activity == "unknown":
-            return jsonify({"error": "Couldn't confirm whether the previous test is still "
-                                     "running (process check failed). Try again in a moment."}), 503
-        if activity:
-            return jsonify({"error": "Already running."}), 400
+        refused = _start_activity_error()
+        if refused:
+            return refused
 
-        data     = request.json or {}
-        device   = data.get("device", "")
-        serial   = data.get("serial", "").strip()
-        platform = (data.get("platform") or "android").lower()
+    data     = request.json or {}
+    device   = data.get("device", "")
+    platform = (data.get("platform") or "android").lower()
 
-        # Optional WiFi ADB connect (Android only)
-        wifi_addr = (data.get("wifi_addr") or "").strip()
-        if platform == "android" and data.get("wifi_mode") and wifi_addr:
-            device, err = _wifi_target(device, wifi_addr)
-            if err:
-                return jsonify({"error": err}), 400
-            failed = _adb_connect_error(wifi_addr)
-            if failed:
-                return jsonify({"error": failed[0]}), failed[1]
+    # adb and ps calls below run outside _lock: status polls, Stop and the
+    # watchdog wait on it, and these can take tens of seconds (review
+    # 2026-12-10). What they decided is re-checked under _lock before the
+    # run is spawned.
+    wifi_addr = (data.get("wifi_addr") or "").strip()
+    if platform == "android" and data.get("wifi_mode") and wifi_addr:
+        device, err = _wifi_target(device, wifi_addr)
+        if err:
+            return jsonify({"error": err}), 400
+        failed = _adb_connect_error(wifi_addr)
+        if failed:
+            return jsonify({"error": failed[0]}), failed[1]
 
-        # Not onto the phone a Regression is using (review 2026-12-09).
+    # Not onto the phone a Regression is using (review 2026-12-09).
+    with _reg_lock:
+        snap = _reg_snapshot()
+        reg_since = _reg_state.get("start_ts")
+    if platform == "android":
+        starting, _run_id, reg_pid, proc_running, reg_dev = snap
+        reg_busy = starting or proc_running or bool(
+            reg_pid and _reg_state.get("proc") is None
+            and _identity_since(reg_pid, reg_since, _REG_MODES) is not False)
+        if reg_busy:
+            same = _same_phone(device, reg_dev) if reg_dev else None
+            if same is not False:
+                return jsonify({"error": "A Regression is running on this phone "
+                                         "(or its phone can't be told apart). "
+                                         "Wait for it to finish."}), 409
+
+    with _lock:
+        refused = _start_activity_error()
+        if refused:
+            return refused
         if platform == "android":
             with _reg_lock:
-                reg_busy = bool(_reg_state.get("starting") or _reg_activity())
-                reg_dev = _reg_state.get("device") or ""
-            if reg_busy:
-                same = _same_phone(device, reg_dev) if reg_dev else None
-                if same is not False:
-                    return jsonify({"error": "A Regression is running on this phone "
-                                             "(or its phone can't be told apart). "
-                                             "Wait for it to finish."}), 409
+                changed = _reg_snapshot() != snap
+            if changed:
+                return jsonify({"error": "A Regression started or changed meanwhile. "
+                                         "Try Start again."}), 409
+
+        serial   = data.get("serial", "").strip()
 
         symptoms = data.get("symptoms") or AK_SYMPTOMS[:3]
         slack_webhook = (data.get("slack_webhook") or "").strip()
@@ -1690,7 +1812,7 @@ def api_stop():
         proc = _state["proc"]
         pid = _state.get("pid")
         use_proc = bool(proc and proc.poll() is None)
-        ident = _pid_identity(pid) if (not use_proc and pid) else False
+        ident = _identity_since(pid, _state.get("start_ts")) if (not use_proc and pid) else False
         use_pid = ident is True
         if ident is None:
             # Re-attached pid is alive but `ps` couldn't confirm it's our run
@@ -1876,6 +1998,7 @@ def _regression_start():
     run_dir = REG_RUNS_DIR / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
     log_f = open(run_dir / "log.txt", "w", encoding="utf-8")
+    start_ts = time.time()
     try:
         proc = subprocess.Popen(
             _entry_point_cmd("--run-regression", "run_regression.py",
@@ -1894,14 +2017,15 @@ def _regression_start():
         _reg_state["proc"]      = proc
         _reg_state["pid"]       = proc.pid
         _reg_state["run_id"]    = run_id
+        _reg_state["start_ts"]  = start_ts
         _reg_state["device"]    = device
         _reg_state["log"]       = []
         _reg_state["results"]   = None
         _reg_state["done"]      = False
         _reg_state["exit_code"] = None
-    # Outlives a web restart, so the next server still knows this phone is
-    # taken (review 2026-12-10, P1).
-    _persist_reg_state(proc.pid, device, run_id, run_dir)
+        # Outlives a web restart, so the next server still knows this phone
+        # is taken (review 2026-12-10, P1).
+        _persist_reg_state(proc.pid, device, run_id, run_dir, start_ts)
 
     threading.Thread(target=_stream_reg_output, args=(proc, run_id, run_dir), daemon=True).start()
     return jsonify({"ok": True})
