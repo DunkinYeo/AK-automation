@@ -187,33 +187,63 @@ def _pid_identity(pid, modes=_RUN_MODES):
         return None
 
 
+_PY_INTERP_RE = re.compile(r"(^|/)python[0-9.]*(w)?(\.exe)?$", re.IGNORECASE)
+
+
+def _starts_with_arg(text: str, value: str):
+    """If text (leading space allowed) begins with value as one whole
+    argument (bare or in double quotes), return what follows, else None."""
+    text = text.lstrip()
+    for head in (f'"{value}"', value):
+        if text.startswith(head):
+            rest = text[len(head):]
+            if rest[:1] in ("", " ", "\t", "\r", "\n"):
+                return rest
+    return None
+
+
 def _cmdline_is_our_run(out: str, modes=_RUN_MODES) -> bool:
     """out: a process command line, backslashes already turned into /.
-    modes: the dispatch flags that count (long run, or regression)."""
+    modes: the dispatch flags that count (long run, or regression).
+
+    Matched by position, never by "the path appears somewhere": a reused
+    pid running another program that merely takes our path (or our flag)
+    as an argument must not pass -- re-attach and Stop act on what this
+    accepts (reviews 2026-12-10)."""
+    line = out.strip()
+    if getattr(sys, "frozen", False):
+        # Standalone build: `<this exe> <mode flag> ...` (_entry_point_cmd).
+        # There are no src/*.py files to match, so the script check below
+        # doesn't run at all here.
+        exe = str(sys.executable).replace("\\", "/")
+        rest = _starts_with_arg(line, exe) if exe else None
+        if rest is None:
+            return False
+        args = rest.split()
+        return bool(args) and args[0] in modes
+    # Source run: `<python> <ROOT/src/script.py> ...` -- the script must be
+    # the first argument of a python interpreter.
     scripts = {"--main": "main.py", "--main-ios": "main_ios.py",
                "--run-regression": "run_regression.py"}
-    our_paths = [str(ROOT / "src" / scripts[m]).replace("\\", "/") for m in modes]
-    if any(p in out for p in our_paths):
-        return True
-    # The standalone build runs a test as this same executable plus a mode
-    # flag (_entry_point_cmd: `<exe> --main --config ...`), so the paths
-    # above never appear (review 2026-12-09). Exact, not "the path and a
-    # flag somewhere": the executable must be the command itself (argv[0])
-    # and the flag its first argument -- a reused pid running some other
-    # program that merely takes that path and --main as arguments must not
-    # pass, since Stop signals whatever this accepts (review 2026-12-10).
-    if getattr(sys, "frozen", False):
-        exe = str(sys.executable).replace("\\", "/")
-        if not exe:
-            return False
-        line = out.strip()
-        for head in (f'"{exe}"', exe):
-            if line.startswith(head):
-                rest = line[len(head):]
-                if rest[:1] not in ("", " ", "\t"):
-                    continue          # a longer path that only starts like ours
-                args = rest.split()
-                return bool(args) and args[0] in modes
+    exe = str(sys.executable).replace("\\", "/")
+    for m in modes:
+        script = str(ROOT / "src" / scripts[m]).replace("\\", "/")
+        interp = None
+        rest = _starts_with_arg(line, exe) if exe else None
+        if rest is not None and _starts_with_arg(rest, script) is not None:
+            return True
+        # Another interpreter (the run may predate a venv change): argv[0]
+        # is one token naming python, quoted or not.
+        if line.startswith('"'):
+            close = line.find('"', 1)
+            if close > 0:
+                interp, rest = line[1:close], line[close + 1:]
+        else:
+            parts = line.split(None, 1)
+            if parts:
+                interp, rest = parts[0], (parts[1] if len(parts) > 1 else "")
+        if interp and _PY_INTERP_RE.search(interp) and _starts_with_arg(rest, script) is not None:
+            return True
     return False
 
 
