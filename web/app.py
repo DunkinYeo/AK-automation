@@ -96,11 +96,15 @@ def _pid_alive(pid) -> bool:
         return False
 
 
+_RUN_MODES = ("--main", "--main-ios")
+_REG_MODES = ("--run-regression",)
+
+
 def _pid_is_our_run(pid) -> bool:
     return _pid_identity(pid) is True
 
 
-def _pid_identity(pid):
+def _pid_identity(pid, modes=_RUN_MODES):
     """True: alive and one of our runs. False: gone, or alive but something
     else. None: alive, but the check itself failed (slow/failed ps) -- not
     known either way (review 2026-12-08: /api/stop treated that as gone).
@@ -161,7 +165,7 @@ def _pid_identity(pid):
         # src/main.py), which is exactly the kind of false-positive #20/#28
         # exist to prevent. api_start spawns with str(ROOT / "src" / entry),
         # so comparing against that same construction is the correct match.
-        return _cmdline_is_our_run(out)
+        return _cmdline_is_our_run(out, modes)
     except BaseException:
         # Deliberately BaseException, not Exception: reproduced live on
         # windows-latest (2026-07-29) — spawning the PowerShell subprocess
@@ -183,23 +187,33 @@ def _pid_identity(pid):
         return None
 
 
-def _cmdline_is_our_run(out: str) -> bool:
-    """out: a process command line, backslashes already turned into /."""
-    our_paths = (
-        str(ROOT / "src" / "main.py").replace("\\", "/"),
-        str(ROOT / "src" / "main_ios.py").replace("\\", "/"),
-    )
+def _cmdline_is_our_run(out: str, modes=_RUN_MODES) -> bool:
+    """out: a process command line, backslashes already turned into /.
+    modes: the dispatch flags that count (long run, or regression)."""
+    scripts = {"--main": "main.py", "--main-ios": "main_ios.py",
+               "--run-regression": "run_regression.py"}
+    our_paths = [str(ROOT / "src" / scripts[m]).replace("\\", "/") for m in modes]
     if any(p in out for p in our_paths):
         return True
     # The standalone build runs a test as this same executable plus a mode
     # flag (_entry_point_cmd: `<exe> --main --config ...`), so the paths
-    # above never appear -- after a restart the dashboard didn't know its
-    # own run and let a second one start (review 2026-12-09).
+    # above never appear (review 2026-12-09). Exact, not "the path and a
+    # flag somewhere": the executable must be the command itself (argv[0])
+    # and the flag its first argument -- a reused pid running some other
+    # program that merely takes that path and --main as arguments must not
+    # pass, since Stop signals whatever this accepts (review 2026-12-10).
     if getattr(sys, "frozen", False):
         exe = str(sys.executable).replace("\\", "/")
-        if exe and exe in out:
-            rest = out.split(exe, 1)[1]
-            return re.search(r'(^|[\s"])--main(-ios)?(?=[\s"]|$)', rest) is not None
+        if not exe:
+            return False
+        line = out.strip()
+        for head in (f'"{exe}"', exe):
+            if line.startswith(head):
+                rest = line[len(head):]
+                if rest[:1] not in ("", " ", "\t"):
+                    continue          # a longer path that only starts like ours
+                args = rest.split()
+                return bool(args) and args[0] in modes
     return False
 
 
@@ -322,29 +336,139 @@ _lock = threading.Lock()
 # ── Regression state ──────────────────────────────────────────────────────────
 _reg_state: dict = {"proc": None, "log": [], "results": None, "done": False, "exit_code": None}
 _reg_lock = threading.Lock()
+_REG_STATE_FILE = ROOT / "runtime" / "web_reg_state.json"
 
 # ── Hub state (team dashboard) ────────────────────────────────────────────────
 _hub_sessions: dict = {}
 _hub_lock = threading.Lock()
 
-REG_RESULT_JSON = str(ROOT / "output" / "_reg_results.json")
+REG_RUNS_DIR = ROOT / "output" / "regression_runs"
 REG_SUITES = "main,diary,menu-study"
 
 
-def _stream_reg_output(proc):
-    for line in proc.stdout:
-        with _reg_lock:
-            _reg_state["log"].append(line.rstrip())
-    proc.wait()
+def _reg_proc_running(proc) -> bool:
+    """proc: a Popen, or None."""
+    return bool(proc and proc.poll() is None)
+
+
+def _reg_activity():
+    """"active" / "unknown" / None, like _run_activity() for the long run.
+    Covers a regression re-attached after a web restart (pid only): before,
+    the proc and its phone lived only in this process's memory, so after a
+    restart a still-running regression's phone looked free (review
+    2026-12-10). Call with _reg_lock held."""
+    if _reg_proc_running(_reg_state["proc"]):
+        return "active"
+    pid = _reg_state.get("pid")
+    if not pid or _reg_state["proc"] is not None:
+        return None
+    ident = _pid_identity(pid, _REG_MODES)
+    return "active" if ident is True else "unknown" if ident is None else None
+
+
+def _persist_reg_state(pid, device, run_id, run_dir) -> None:
+    try:
+        _REG_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        _REG_STATE_FILE.write_text(json.dumps(
+            {"pid": pid, "device": device, "run_id": run_id, "run_dir": str(run_dir)}))
+    except Exception:
+        pass
+
+
+def _clear_reg_state_file(run_id) -> None:
+    """Only if the file still names this run -- a newer run's is kept."""
+    try:
+        saved = json.loads(_REG_STATE_FILE.read_text())
+        if saved.get("run_id") == run_id:
+            _REG_STATE_FILE.unlink()
+    except Exception:
+        pass
+
+
+def _finish_reg_run(run_id, run_dir, exit_code) -> None:
+    """Record a run's end -- only into its own state. A finished run's
+    thread writing after a new run started made the new one look done or
+    showed the old results (review 2026-12-10, P2)."""
+    try:
+        p = Path(run_dir) / "results.json"
+        results = json.loads(p.read_text(encoding="utf-8")) if p.exists() else None
+    except Exception:
+        results = None
     with _reg_lock:
-        _reg_state["exit_code"] = proc.returncode
+        if _reg_state.get("run_id") != run_id:
+            return
+        _reg_state["exit_code"] = exit_code
         _reg_state["done"] = True
+        _reg_state["results"] = results
+    _clear_reg_state_file(run_id)
+
+
+def _tail_reg_log(run_id, run_dir, still_running) -> None:
+    """Follow a run's log file into _reg_state["log"] while it runs.
+    The run writes to a file, not a pipe: a pipe broke when the web server
+    restarted, and the new server couldn't read it anyway."""
+    path = Path(run_dir) / "log.txt"
+    pos = 0
+
+    def _read_new():
+        nonlocal pos
         try:
-            p = Path(REG_RESULT_JSON)
-            if p.exists():
-                _reg_state["results"] = json.loads(p.read_text(encoding="utf-8"))
-        except Exception:
-            pass
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                f.seek(pos)
+                chunk = f.read()
+                pos = f.tell()
+        except OSError:
+            return
+        lines = [ln.rstrip() for ln in chunk.splitlines()]
+        if lines:
+            with _reg_lock:
+                if _reg_state.get("run_id") == run_id:
+                    _reg_state["log"].extend(lines)
+
+    while still_running():
+        _read_new()
+        time.sleep(0.5)
+    _read_new()
+
+
+def _stream_reg_output(proc, run_id, run_dir):
+    _tail_reg_log(run_id, run_dir, lambda: proc.poll() is None)
+    _finish_reg_run(run_id, run_dir, proc.wait())
+
+
+def _watch_reattached_reg(pid, run_id, run_dir):
+    # Alive is enough here (cheap, polled twice a second); whether the pid
+    # is really ours is re-checked by _reg_activity() on every status poll.
+    _tail_reg_log(run_id, run_dir, lambda: _pid_alive(pid))
+    with _reg_lock:
+        if _reg_state.get("run_id") == run_id:
+            _reg_state["pid"] = None
+    _finish_reg_run(run_id, run_dir, None)      # exit code unknown after a restart
+
+
+def _load_persisted_reg() -> None:
+    """On server boot: pick a still-running regression back up, so its
+    phone stays taken (Start and a second Regression are refused)."""
+    try:
+        if not _REG_STATE_FILE.exists():
+            return
+        saved = json.loads(_REG_STATE_FILE.read_text())
+        pid, run_id, run_dir = saved.get("pid"), saved.get("run_id"), saved.get("run_dir")
+        ident = _pid_identity(pid, _REG_MODES) if (pid and run_id and run_dir) else False
+        if ident is False:
+            if not (pid and _pid_alive(pid)):
+                _REG_STATE_FILE.unlink()
+            return
+        with _reg_lock:
+            _reg_state.update({"proc": None, "pid": int(pid), "device": saved.get("device") or "",
+                               "run_id": run_id, "log": [], "results": None,
+                               "done": False, "exit_code": None})
+        threading.Thread(target=_watch_reattached_reg, args=(int(pid), run_id, run_dir),
+                         daemon=True).start()
+        print(f"[reg-state] Regression pid={pid} still running"
+              f"{'' if ident else ' (unverified)'}; its phone stays taken", flush=True)
+    except Exception:
+        pass
 
 # ── AK selectors (English only) ───────────────────────────────────────────────
 AK_SELECTORS = {
@@ -1367,8 +1491,7 @@ def api_start():
         # Not onto the phone a Regression is using (review 2026-12-09).
         if platform == "android":
             with _reg_lock:
-                reg_busy = bool(_reg_state.get("starting")
-                                or (_reg_state["proc"] and _reg_state["proc"].poll() is None))
+                reg_busy = bool(_reg_state.get("starting") or _reg_activity())
                 reg_dev = _reg_state.get("device") or ""
             if reg_busy:
                 same = _same_phone(device, reg_dev) if reg_dev else None
@@ -1648,7 +1771,7 @@ def api_regression_start():
     # phone (review 2026-12-09). "starting" holds the slot until the proc
     # is registered or the start gives up.
     with _reg_lock:
-        if _reg_state.get("starting") or (_reg_state["proc"] and _reg_state["proc"].poll() is None):
+        if _reg_state.get("starting") or _reg_activity():
             return jsonify({"error": "Regression already running"}), 400
         _reg_state["starting"] = True
         _reg_state["device"] = ""
@@ -1717,41 +1840,47 @@ def _regression_start():
     with open(cfg_path, "w", encoding="utf-8") as f:
         yaml.dump(cfg, f, allow_unicode=True, default_flow_style=False)
 
-    import os as _os
-    _os.makedirs(str(ROOT / "output"), exist_ok=True)
-    # Clear old result file
+    # Each run gets its own result and log files, so a finished run can't
+    # hand its results to the next one (review 2026-12-10, P2).
+    run_id = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    run_dir = REG_RUNS_DIR / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    log_f = open(run_dir / "log.txt", "w", encoding="utf-8")
     try:
-        Path(REG_RESULT_JSON).unlink(missing_ok=True)
-    except Exception:
-        pass
-
-    proc = subprocess.Popen(
-        _entry_point_cmd("--run-regression", "run_regression.py",
-                          "--config", str(cfg_path),
-                          "--suite", REG_SUITES,
-                          "--result-json", REG_RESULT_JSON),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        cwd=str(ROOT),
-    )
+        proc = subprocess.Popen(
+            _entry_point_cmd("--run-regression", "run_regression.py",
+                              "--config", str(cfg_path),
+                              "--suite", REG_SUITES,
+                              "--result-json", str(run_dir / "results.json")),
+            stdout=log_f,
+            stderr=subprocess.STDOUT,
+            cwd=str(ROOT),
+            # Lines reach the log file (and the page) as they're printed.
+            env={**os.environ, "PYTHONUNBUFFERED": "1"},
+        )
+    finally:
+        log_f.close()           # the child has its own handle
     with _reg_lock:
         _reg_state["proc"]      = proc
+        _reg_state["pid"]       = proc.pid
+        _reg_state["run_id"]    = run_id
         _reg_state["device"]    = device
         _reg_state["log"]       = []
         _reg_state["results"]   = None
         _reg_state["done"]      = False
         _reg_state["exit_code"] = None
+    # Outlives a web restart, so the next server still knows this phone is
+    # taken (review 2026-12-10, P1).
+    _persist_reg_state(proc.pid, device, run_id, run_dir)
 
-    threading.Thread(target=_stream_reg_output, args=(proc,), daemon=True).start()
+    threading.Thread(target=_stream_reg_output, args=(proc, run_id, run_dir), daemon=True).start()
     return jsonify({"ok": True})
 
 
 @app.route("/api/regression/status")
 def api_regression_status():
     with _reg_lock:
-        proc    = _reg_state["proc"]
-        running = bool(proc and proc.poll() is None)
+        running = _reg_activity() is not None
         return jsonify({
             "running":   running,
             "done":      _reg_state["done"],
@@ -2784,6 +2913,7 @@ def main():
     # the one to call this (see _register_exit_hooks docstring).
     _register_exit_hooks()
     _load_persisted_run()
+    _load_persisted_reg()
     # Only start the auto-open-report watcher once the server is actually
     # running — not on plain `import web.app` (a test/script importing this
     # module and touching _state["out_dir"] would otherwise risk a real
