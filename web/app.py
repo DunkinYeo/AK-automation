@@ -8,6 +8,7 @@ import html as _html
 import json
 import logging
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -160,11 +161,7 @@ def _pid_identity(pid):
         # src/main.py), which is exactly the kind of false-positive #20/#28
         # exist to prevent. api_start spawns with str(ROOT / "src" / entry),
         # so comparing against that same construction is the correct match.
-        our_paths = (
-            str(ROOT / "src" / "main.py").replace("\\", "/"),
-            str(ROOT / "src" / "main_ios.py").replace("\\", "/"),
-        )
-        return any(p in out for p in our_paths)
+        return _cmdline_is_our_run(out)
     except BaseException:
         # Deliberately BaseException, not Exception: reproduced live on
         # windows-latest (2026-07-29) — spawning the PowerShell subprocess
@@ -184,6 +181,26 @@ def _pid_identity(pid):
         # good run), never "sent a kill signal to an unrelated process".
         # None, not False: callers that clear state must not read it as gone.
         return None
+
+
+def _cmdline_is_our_run(out: str) -> bool:
+    """out: a process command line, backslashes already turned into /."""
+    our_paths = (
+        str(ROOT / "src" / "main.py").replace("\\", "/"),
+        str(ROOT / "src" / "main_ios.py").replace("\\", "/"),
+    )
+    if any(p in out for p in our_paths):
+        return True
+    # The standalone build runs a test as this same executable plus a mode
+    # flag (_entry_point_cmd: `<exe> --main --config ...`), so the paths
+    # above never appear -- after a restart the dashboard didn't know its
+    # own run and let a second one start (review 2026-12-09).
+    if getattr(sys, "frozen", False):
+        exe = str(sys.executable).replace("\\", "/")
+        if exe and exe in out:
+            rest = out.split(exe, 1)[1]
+            return re.search(r'(^|[\s"])--main(-ios)?(?=[\s"]|$)', rest) is not None
+    return False
 
 
 def _run_already_active() -> bool:
@@ -270,18 +287,28 @@ def _load_persisted_run() -> None:
             return
         saved = json.loads(_RUN_STATE_FILE.read_text())
         pid, start_ts = saved.get("pid"), saved.get("start_ts")
-        if pid and start_ts and _pid_is_our_run(pid):
+        ident = _pid_identity(pid) if (pid and start_ts) else False
+        if ident is not False:
+            # None: alive, but the identity check failed (ps failed or
+            # timed out). Held in memory too, not just kept in the file:
+            # left out, Start saw nothing running and could put a second
+            # run on the same phone (review 2026-12-09). Held, Start/Stop
+            # answer "can't check yet" (503) and /api/status re-checks on
+            # every poll.
             _state["pid"] = int(pid)
             _state["start_ts"] = float(start_ts)
             out_dir = saved.get("out_dir")
             if out_dir and Path(out_dir).is_dir():
                 _state["out_dir"] = out_dir
-            print(f"[run-state] Re-attached to running test (pid={pid})", flush=True)
+            if ident:
+                print(f"[run-state] Re-attached to running test (pid={pid})", flush=True)
+            else:
+                print(f"[run-state] Run pid={pid} is alive but unverified; "
+                      "holding it until the check works", flush=True)
         elif not (pid and _pid_alive(pid)):
             _clear_run_state()
-        # else: alive but its identity couldn't be confirmed (e.g. `ps`
-        # blocked in a sandbox, or timed out) -- don't re-attach, but keep
-        # the file so a later server start can still find the run.
+        # else: alive, but some other process now (a reused pid) -- not
+        # ours to hold; the file stays for a later look.
     except Exception:
         pass
 
@@ -729,7 +756,9 @@ def _kill_proc():
         # Identity-checked, not just alive (issue #30 — #20 missed this
         # 4th call site): a stale/reused pid must not suppress the
         # screen-timeout backstop below by looking like a live run.
-        run_alive = bool(_state.get("pid") and _pid_is_our_run(_state["pid"]))
+        # Unknown (check failed) counts as alive: resetting the timeout
+        # under a live run is the worse mistake.
+        run_alive = bool(_state.get("pid") and _pid_identity(_state["pid"]) is not False)
     # Same backstop as /api/stop: web-server restart/shutdown that takes the
     # run down with it must not leave the 24h marker on the device. Skipped
     # while a run is still alive — resetting the timeout under a live run
@@ -835,6 +864,98 @@ def _entry_point_cmd(mode_flag: str, script_name: str, *extra_args: str) -> list
     if getattr(sys, "frozen", False):
         return [sys.executable, mode_flag, *extra_args]
     return [sys.executable, str(ROOT / "src" / script_name), *extra_args]
+
+
+_IP_PORT_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?$")
+
+
+def _usb_wifi_ip(serial: str):
+    """The Wi-Fi IPv4 of a USB-attached phone, or None if it can't be read."""
+    try:
+        r = subprocess.run(["adb", "-s", serial, "shell", "ip", "route"],
+                           capture_output=True, text=True, timeout=5)
+        if r.returncode != 0:
+            return None
+        m = re.search(r"src (\d+\.\d+\.\d+\.\d+)", r.stdout or "")
+        return m.group(1) if m else None
+    except Exception:
+        return None
+
+
+def _wifi_target(device: str, wifi_addr: str):
+    """Pick the adb target for a Wi-Fi start. Returns (device, error).
+
+    Review 2026-12-09: with phone A picked in the list and phone B's
+    address typed in, the old code connected to B but kept A as the
+    target, so the test ran on the wrong phone. Checked before connecting:
+    the typed address must be the picked phone, or the run is refused."""
+    if not device or device == wifi_addr:
+        return wifi_addr, None
+    host = wifi_addr.split(":", 1)[0]
+    if _IP_PORT_RE.match(device):
+        if device.split(":", 1)[0] == host:
+            return wifi_addr, None
+        return None, (f"Picked device {device} isn't the Wi-Fi address {wifi_addr}. "
+                      "Pick that phone, or clear the Wi-Fi address.")
+    ip = _usb_wifi_ip(device)
+    if ip is None:
+        return None, (f"Couldn't read the Wi-Fi address of {device} to check it matches "
+                      f"{wifi_addr}. Check the USB connection, or pick the Wi-Fi device.")
+    if ip != host:
+        return None, (f"Wi-Fi address {wifi_addr} belongs to another phone: "
+                      f"{device} is on {ip}. Pick the matching phone.")
+    # Same phone: run over Wi-Fi, which is what Wi-Fi mode is for.
+    return wifi_addr, None
+
+
+def _adb_connect_error(wifi_addr: str):
+    """None when connected, else (message, status)."""
+    try:
+        result = subprocess.run(["adb", "connect", wifi_addr],
+                                capture_output=True, text=True, timeout=10)
+        output = (result.stdout + result.stderr).strip()
+        if "connected" not in output.lower() and "already connected" not in output.lower():
+            return f"ADB connect failed: {output}", 400
+        return None
+    except Exception as e:
+        return f"ADB connect error: {e}", 500
+
+
+def _adb_serialno(device: str):
+    try:
+        r = subprocess.run(["adb", "-s", device, "shell", "getprop", "ro.serialno"],
+                           capture_output=True, text=True, timeout=5)
+        out = (r.stdout or "").strip()
+        return out if r.returncode == 0 and out else None
+    except Exception:
+        return None
+
+
+def _same_phone(a: str, b: str):
+    """True/False, or None when it can't be told (an empty target lets
+    Appium pick any phone; an unreadable serial)."""
+    if not a or not b:
+        return None
+    if a == b:
+        return True
+    sa, sb = _adb_serialno(a), _adb_serialno(b)
+    if sa is None or sb is None:
+        return None
+    return sa == sb
+
+
+def _long_run_android_device():
+    """(is_android, udid) of the long run in _state. udid "" = not known."""
+    if "device" in _state and _state.get("proc") is not None:
+        plat, dev = _state.get("platform") or "android", _state.get("device") or ""
+    else:
+        try:
+            cfg = yaml.safe_load((ROOT / "config" / "_web_run.yaml").read_text(encoding="utf-8")) or {}
+        except Exception:
+            return True, ""
+        plat = (cfg.get("platform") or "android").lower()
+        dev = (cfg.get("android") or {}).get("udid", "") or ""
+    return plat != "ios", dev
 
 
 @app.route("/api/detect-wifi", methods=["POST"])
@@ -1236,18 +1357,25 @@ def api_start():
         # Optional WiFi ADB connect (Android only)
         wifi_addr = (data.get("wifi_addr") or "").strip()
         if platform == "android" and data.get("wifi_mode") and wifi_addr:
-            try:
-                result = subprocess.run(
-                    ["adb", "connect", wifi_addr],
-                    capture_output=True, text=True, timeout=10,
-                )
-                output = (result.stdout + result.stderr).strip()
-                if "connected" not in output.lower() and "already connected" not in output.lower():
-                    return jsonify({"error": f"ADB connect failed: {output}"}), 400
-                if not device:
-                    device = wifi_addr
-            except Exception as e:
-                return jsonify({"error": f"ADB connect error: {e}"}), 500
+            device, err = _wifi_target(device, wifi_addr)
+            if err:
+                return jsonify({"error": err}), 400
+            failed = _adb_connect_error(wifi_addr)
+            if failed:
+                return jsonify({"error": failed[0]}), failed[1]
+
+        # Not onto the phone a Regression is using (review 2026-12-09).
+        if platform == "android":
+            with _reg_lock:
+                reg_busy = bool(_reg_state.get("starting")
+                                or (_reg_state["proc"] and _reg_state["proc"].poll() is None))
+                reg_dev = _reg_state.get("device") or ""
+            if reg_busy:
+                same = _same_phone(device, reg_dev) if reg_dev else None
+                if same is not False:
+                    return jsonify({"error": "A Regression is running on this phone "
+                                             "(or its phone can't be told apart). "
+                                             "Wait for it to finish."}), 409
 
         symptoms = data.get("symptoms") or AK_SYMPTOMS[:3]
         slack_webhook = (data.get("slack_webhook") or "").strip()
@@ -1324,6 +1452,8 @@ def api_start():
         cmd = _entry_point_cmd(mode_flag, entry, "--config", str(cfg_path))
         if data.get("skip_regression"):
             cmd.append("--skip-regression")
+        _state["platform"] = platform
+        _state["device"]   = device if platform == "android" else ""
         _state["proc"]     = subprocess.Popen(
             cmd,
             cwd=str(ROOT),
@@ -1512,10 +1642,24 @@ def api_inject_now():
 
 @app.route("/api/regression/start", methods=["POST"])
 def api_regression_start():
+    # The check and the claim happen under one lock hold: two quick clicks
+    # used to both pass the check (it only looked at a proc that wasn't
+    # registered until after Popen) and start two regressions on the same
+    # phone (review 2026-12-09). "starting" holds the slot until the proc
+    # is registered or the start gives up.
     with _reg_lock:
-        if _reg_state["proc"] and _reg_state["proc"].poll() is None:
+        if _reg_state.get("starting") or (_reg_state["proc"] and _reg_state["proc"].poll() is None):
             return jsonify({"error": "Regression already running"}), 400
+        _reg_state["starting"] = True
+        _reg_state["device"] = ""
+    try:
+        return _regression_start()
+    finally:
+        with _reg_lock:
+            _reg_state["starting"] = False
 
+
+def _regression_start():
     data   = request.json or {}
     device = data.get("device", "")
     serial = data.get("serial", "").strip()
@@ -1523,18 +1667,34 @@ def api_regression_start():
     # WiFi ADB connect (same as api_start)
     wifi_addr = (data.get("wifi_addr") or "").strip()
     if data.get("wifi_mode") and wifi_addr:
-        try:
-            result = subprocess.run(
-                ["adb", "connect", wifi_addr],
-                capture_output=True, text=True, timeout=10,
-            )
-            output = (result.stdout + result.stderr).strip()
-            if "connected" not in output.lower() and "already connected" not in output.lower():
-                return jsonify({"error": f"ADB connect failed: {output}"}), 400
-            if not device:
-                device = wifi_addr
-        except Exception as e:
-            return jsonify({"error": f"ADB connect error: {e}"}), 500
+        device, err = _wifi_target(device, wifi_addr)
+        if err:
+            return jsonify({"error": err}), 400
+        failed = _adb_connect_error(wifi_addr)
+        if failed:
+            return jsonify({"error": failed[0]}), failed[1]
+
+    # Not onto the phone the long run is using (review 2026-12-09: nothing
+    # stopped it). The device is published first so a Start racing in
+    # after this check sees it (api_start checks _reg_state under _lock).
+    with _reg_lock:
+        _reg_state["device"] = device
+    # adb reads happen outside _lock (status polls wait on it); a run that
+    # starts after this check sees our device in _reg_state instead.
+    with _lock:
+        activity = _run_activity()
+        is_android, run_dev = _long_run_android_device() if activity else (False, "")
+    if activity and is_android:
+        same = _same_phone(device, run_dev)
+        if same is not False:
+            if same:
+                why = "is running on this phone"
+            elif activity == "active":
+                why = "is running and its phone can't be told apart from this one"
+            else:
+                why = "may still be running (process check failed)"
+            return jsonify({"error": f"A long-run test {why}. "
+                                     "Stop it or pick another phone."}), 409
 
     cfg = {
         "platform": "android",
@@ -1577,6 +1737,7 @@ def api_regression_start():
     )
     with _reg_lock:
         _reg_state["proc"]      = proc
+        _reg_state["device"]    = device
         _reg_state["log"]       = []
         _reg_state["results"]   = None
         _reg_state["done"]      = False
