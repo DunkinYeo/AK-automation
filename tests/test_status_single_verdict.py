@@ -34,7 +34,7 @@ def _state(monkeypatch, tmp_path, events, proc=None, pid=None, stopping=False):
     monkeypatch.setitem(app_mod._state, "start_ts", time.time() - 60)
     monkeypatch.setitem(app_mod._state, "out_dir", str(tmp_path))
     monkeypatch.setitem(app_mod._state, "stopping", stopping)
-    monkeypatch.setattr(app_mod, "_clear_run_state", lambda: None)
+    monkeypatch.setattr(app_mod, "_clear_run_state", lambda *a: None)
     monkeypatch.setattr(app_mod, "_persist_run_state", lambda *a: None)
     monkeypatch.setattr(app_mod, "appium_ok", lambda force=False: True)
     return app_mod.app.test_client()

@@ -61,7 +61,7 @@ def _prep_state(monkeypatch, proc):
     monkeypatch.setitem(app_mod._state, "start_ts", time_mod.time())
     monkeypatch.setitem(app_mod._state, "out_dir", None)
     monkeypatch.setitem(app_mod._state, "stopping", False)
-    monkeypatch.setattr(app_mod, "_clear_run_state", lambda: None)
+    monkeypatch.setattr(app_mod, "_clear_run_state", lambda *a: None)
     monkeypatch.setattr(app_mod, "_clear_interval_override", lambda: None)
     monkeypatch.setattr(app_mod, "_screen_timeout_backstop", lambda: None)
 

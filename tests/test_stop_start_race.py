@@ -171,3 +171,65 @@ def test_regression_that_wont_stop_keeps_its_phone(monkeypatch, st):
     assert app_mod._reg_state["proc"] is proc and app_mod._reg_state["device"] == "R58"
     assert len(streams) == 1                                     # its end is still recorded
     assert c.post("/api/start", json={"device": "R58"}).status_code == 409
+
+
+# ── review 2026-12-11: the gap was in the file/device cleanup ──────────────
+
+def test_start_during_stops_file_cleanup_is_refused_and_later_start_keeps_its_file(monkeypatch, st):
+    """Stop used to drop "stopping" before deleting the recovery file and
+    restoring the device; a Start in that gap got 200, then lost its file."""
+    old = _Proc()
+    monkeypatch.setitem(app_mod._state, "proc", old)
+    monkeypatch.setitem(app_mod._state, "pid", old.pid)
+    monkeypatch.setitem(app_mod._state, "start_ts", 1.0)
+    app_mod._persist_run_state(old.pid, 1.0)
+
+    in_cleanup, release = threading.Event(), threading.Event()
+
+    def slow_backstop():                     # device restore, the last cleanup step
+        in_cleanup.set()
+        release.wait(5)
+    monkeypatch.setattr(app_mod, "_screen_timeout_backstop", slow_backstop)
+    new = _Proc(dies=False)
+    monkeypatch.setattr(app_mod.subprocess, "Popen", lambda *a, **k: new)
+
+    stops = []
+    t = threading.Thread(target=lambda: stops.append(
+        app_mod.app.test_client().post("/api/stop").status_code))
+    t.start()
+    assert in_cleanup.wait(5)
+    c = app_mod.app.test_client()
+    during = c.post("/api/start", json={"device": "R58", "platform": "ios"})
+    release.set()
+    t.join(5)
+    assert during.status_code == 409 and stops == [200]
+    assert app_mod._state["stopping"] is False
+
+    after = c.post("/api/start", json={"device": "R58", "platform": "ios"})
+    assert after.status_code == 200
+    assert json.loads(app_mod._RUN_STATE_FILE.read_text())["pid"] == new.pid
+
+
+def test_stop_cleanup_keeps_a_file_naming_another_run(monkeypatch, st):
+    old = _Proc()
+    monkeypatch.setitem(app_mod._state, "proc", old)
+    monkeypatch.setitem(app_mod._state, "pid", old.pid)
+    app_mod._persist_run_state(999, 2.0)          # a newer run's file
+    assert app_mod.app.test_client().post("/api/stop").status_code == 200
+    assert json.loads(app_mod._RUN_STATE_FILE.read_text())["pid"] == 999
+
+
+def test_stopping_is_released_even_if_cleanup_raises(monkeypatch, st):
+    old = _Proc()
+    monkeypatch.setitem(app_mod._state, "proc", old)
+    monkeypatch.setitem(app_mod._state, "pid", old.pid)
+
+    def boom():
+        raise RuntimeError("adb gone")
+    monkeypatch.setattr(app_mod, "_screen_timeout_backstop", boom)
+    app_mod.app.testing = False
+    try:
+        app_mod.app.test_client().post("/api/stop")
+    finally:
+        app_mod.app.testing = True
+    assert app_mod._state["stopping"] is False
