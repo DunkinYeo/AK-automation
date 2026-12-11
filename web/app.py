@@ -396,9 +396,17 @@ def _persist_run_state(pid: int, start_ts: float, out_dir: str | None = None) ->
                               {"pid": pid, "start_ts": start_ts, "out_dir": out_dir})
 
 
-def _clear_run_state() -> None:
+def _clear_run_state(only_pid=None) -> None:
+    """only_pid: delete only if the file still names that run -- a newer
+    run's file is kept."""
     try:
         if _RUN_STATE_FILE.exists():
+            if only_pid is not None:
+                try:
+                    if json.loads(_RUN_STATE_FILE.read_text()).get("pid") != only_pid:
+                        return
+                except (ValueError, OSError):
+                    pass
             _RUN_STATE_FILE.unlink()
     except Exception:
         pass
@@ -1931,21 +1939,28 @@ def api_stop():
         msg = "the test process is still running" + (f" ({error})" if error else "")
         return jsonify({"ok": False, "error": msg + " — try Stop again"}), 500
 
-    with _lock:
-        # Only the run this Stop was for. Start is refused while stopping,
-        # but if anything else replaced the run meanwhile, its state, file
-        # and device settings are not ours to clear.
-        ours = _state["proc"] is proc and _state.get("pid") == pid
+    try:
+        with _lock:
+            # Only the run this Stop was for: if anything else replaced the
+            # run meanwhile, its state, file and device settings are not
+            # ours to clear.
+            ours = _state["proc"] is proc and _state.get("pid") == pid
+            if ours:
+                _state["proc"]     = None
+                _state["start_ts"] = None
+                _state["out_dir"]  = None
+                _state["pid"]      = None
         if ours:
-            _state["proc"]     = None
-            _state["start_ts"] = None
-            _state["out_dir"]  = None
-            _state["pid"]      = None
-        _state["stopping"] = False
-    if ours:
-        _clear_run_state()
-        _clear_interval_override()
-        _screen_timeout_backstop()
+            # Still "stopping" here, so Start keeps refusing until the file
+            # and device cleanup is done. It used to be released before
+            # these, and a Start from another tab in that gap had its new
+            # recovery file deleted by this cleanup (review 2026-12-11, P1).
+            _clear_run_state(pid)
+            _clear_interval_override()
+            _screen_timeout_backstop()
+    finally:
+        with _lock:
+            _state["stopping"] = False
     return jsonify({"ok": True})
 
 

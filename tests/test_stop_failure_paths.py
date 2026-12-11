@@ -22,7 +22,7 @@ def _state(monkeypatch, proc=None, pid=None):
     monkeypatch.setitem(app_mod._state, "out_dir", "/tmp/x")
     monkeypatch.setitem(app_mod._state, "stopping", False)
     cleared = []
-    monkeypatch.setattr(app_mod, "_clear_run_state", lambda: cleared.append(1))
+    monkeypatch.setattr(app_mod, "_clear_run_state", lambda *a: cleared.append(1))
     monkeypatch.setattr(app_mod, "_clear_interval_override", lambda: None)
     monkeypatch.setattr(app_mod, "_screen_timeout_backstop", lambda: None)
     monkeypatch.setattr(app_mod.time, "sleep", lambda s: None)
